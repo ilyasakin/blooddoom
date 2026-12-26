@@ -1,0 +1,304 @@
+namespace blooddoom
+
+test "deterministic trig and atan2 accuracy" {
+    assert abs_f64(det_atan(0.0)) < 0.000001
+    assert abs_f64(det_atan(1.0) - QUARTER_PI) < 0.000001
+    assert abs_f64(det_atan(-1.0) + QUARTER_PI) < 0.000001
+    assert abs_f64(det_atan2(1.0, 0.0) - HALF_PI) < 0.000001
+    assert abs_f64(det_atan2(-1.0, 0.0) + HALF_PI) < 0.000001
+    assert abs_f64(det_atan2(0.0, -1.0) - PI) < 0.000001
+    assert abs_f64(det_atan2(1.0, 1.0) - QUARTER_PI) < 0.000001
+    assert abs_f64(det_atan2(-1.0, -1.0) + 3.0 * QUARTER_PI) < 0.000001
+    assert abs_f64(det_tan(QUARTER_PI) - 1.0) < 0.00001
+}
+
+test "floor ceil mod_pos and fixed point math" {
+    assert floor_i64(2.9) == 2
+    assert floor_i64(-0.1) == -1
+    assert floor_i64(-2.0) == -2
+    assert ceil_i64(2.1) == 3
+    assert ceil_i64(-2.9) == -2
+    assert mod_pos_i64(-1, 64) == 63
+    assert mod_pos_i64(-65, 64) == 63
+    assert mod_pos_i64(130, 64) == 2
+    assert f64_to_fixed(1.5) == 98304
+    assert f64_to_fixed(-0.5) == -32768
+}
+
+test "bsp point_to_subsector and sector_at on demo wad" {
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else {
+        assert false
+        return
+    }
+    let map = wad.load_map(midx)?
+    let .Some(ss0) = point_to_subsector(map, 0.0, -160.0) else {
+        assert false
+        return
+    }
+    assert ss0 < map.ssectors.len()
+    let .Some(sec_main) = sector_at(map, 0.0, -160.0) else {
+        assert false
+        return
+    }
+    assert sec_main == 0
+    let .Some(sec_north) = sector_at(map, 0.0, 256.0) else {
+        assert false
+        return
+    }
+    assert sec_north == 1
+}
+
+test "bsp traverse_bsp_order is front-to-back and deterministic" {
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else {
+        assert false
+        return
+    }
+    let map = wad.load_map(midx)?
+    let out1: Vec<u64> = []
+    let out2: Vec<u64> = []
+    traverse_bsp_order(map, 0.0, -160.0, det_cos(HALF_PI), det_sin(HALF_PI), mut out1)
+    traverse_bsp_order(map, 0.0, -160.0, det_cos(HALF_PI), det_sin(HALF_PI), mut out2)
+    assert !out1.is_empty()
+    assert out1.len() == out2.len()
+    for i in 0..out1.len() {
+        assert out1[i] == out2[i]
+    }
+    // First visited subsector should be the subsector containing the viewer
+    if point_to_subsector(map, 0.0, -160.0) is .Some(player_ss) {
+        assert out1[0] == player_ss
+    }
+}
+
+test "bsp line_of_sight and hitscan_wall_dist respect walls and closed doors" {
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else {
+        assert false
+        return
+    }
+    let map = wad.load_map(midx)?
+
+    // Open line across south of main hall
+    assert line_of_sight(map, -150.0, -160.0, 150.0, -160.0)
+    // Blocked by central pillar (-48..48, -32..32)
+    assert !line_of_sight(map, 0.0, -160.0, 0.0, 100.0)
+    // Clear around pillar into north chamber
+    assert line_of_sight(map, 90.0, -160.0, 90.0, 200.0)
+
+    // Closing sector 1 ceiling down to its floor blocks sight into north chamber
+    let heights = SectorHeights.from_map(map)
+    heights.ceils[1] = heights.floors[1]
+    assert !line_of_sight_with_heights(map, heights, 90.0, -160.0, 90.0, 200.0)
+
+    // Hitscan north from (0, -160) hits central pillar south face at y = -32 (dist = 128)
+    let d_pillar = hitscan_wall_dist(map, 0.0, -160.0, HALF_PI, 1000.0)
+    assert abs_f64(d_pillar - 128.0) < 0.5
+
+    // Hitscan along x=90 into closed door hits portal at y=128 (dist = 288)
+    let d_closed = hitscan_wall_dist_with_heights(map, heights, 90.0, -160.0, 32.0, HALF_PI, 1000.0)
+    assert abs_f64(d_closed - 288.0) < 0.5
+}
+
+test "render_frame_full is deterministic and reacts to dynamic sector heights and flashes" {
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else {
+        assert false
+        return
+    }
+    let map = wad.load_map(midx)?
+    let assets = AssetStore.from_wad(wad)
+    let heights = SectorHeights.from_map(map)
+    let sprites: Vec<RenderSprite> = []
+    let weapon = RenderWeapon { sprite_name: "PISGA0", bob_x: 0.0, bob_y: 0.0, flash_sprite: "" }
+    let hud = RenderHud {
+        health: 100
+        armor: 50
+        ammo: 42
+        weapon: 2
+        keys_mask: 5
+        pain_timer: 0
+        pickup_timer: 0
+        kills: 3
+        total_monsters: 10
+        level_name: "E1M1"
+    }
+    let scratch1 = RenderScratch.new()
+    let scratch2 = RenderScratch.new()
+    let fb1 = Framebuffer.new()
+    let fb2 = Framebuffer.new()
+
+    render_frame_full(map, assets, 80.0, -160.0, 41.0, HALF_PI, heights, sprites, weapon, hud, mut scratch1, mut fb1)
+    render_frame_full(map, assets, 80.0, -160.0, 41.0, HALF_PI, heights, sprites, weapon, hud, mut scratch2, mut fb2)
+    let h1 = fb1.hash_fnv1a()
+    assert h1 == fb2.hash_fnv1a()
+
+    // Reusing scratch on a second call must produce bit-identical output
+    render_frame_full(map, assets, 80.0, -160.0, 41.0, HALF_PI, heights, sprites, weapon, hud, mut scratch1, mut fb1)
+    assert fb1.hash_fnv1a() == h1
+
+    // Lowering sector 1 ceiling (closing door) changes rendered output
+    heights.ceils[1] = 32.0
+    render_frame_full(map, assets, 80.0, -160.0, 41.0, HALF_PI, heights, sprites, weapon, hud, mut scratch1, mut fb1)
+    assert fb1.hash_fnv1a() != h1
+
+    // Pain flash changes rendered output
+    let hud_pain = RenderHud {
+        health: 80
+        armor: 50
+        ammo: 42
+        weapon: 2
+        keys_mask: 5
+        pain_timer: 8
+        pickup_timer: 0
+        kills: 3
+        total_monsters: 10
+        level_name: "E1M1"
+    }
+    render_frame_full(map, assets, 80.0, -160.0, 41.0, HALF_PI, SectorHeights.from_map(map), sprites, weapon, hud_pain, mut scratch1, mut fb1)
+    assert fb1.hash_fnv1a() != h1
+}
+
+test "render_frame_full handles textured walls flats sky sprites clipping and stbar" {
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else {
+        assert false
+        return
+    }
+    let map = wad.load_map(midx)?
+
+    // Construct a synthetic AssetStore with real Texture, Flat, Sprite Patch, COLORMAP, PLAYPAL, STBAR
+    let pal: Vec<Rgb> = []
+    for i in 0..256 {
+        let v = i.to_u8()
+        pal.push(Rgb { r: v, g: (v / 2) + 20, b: 255 - v })
+    }
+    let colormaps: Vec<u8> = Vec.with_capacity<u8>(34 * 256)
+    for row in 0..34 {
+        let shift = if row < 32 { row * 6 } else { 0 }
+        for c in 0..256 {
+            let dimmed = if c > shift { (c - shift).to_u8() } else { 0 }
+            colormaps.push(dimmed)
+        }
+    }
+
+    // 64x64 column-major wall texture for STARTAN3 and SKY1
+    let tex_px: Vec<u8> = Vec.with_capacity<u8>(64 * 64)
+    let tex_op: Vec<u8> = Vec.filled<u8>(64 * 64, 1)
+    for x in 0..64 {
+        for y in 0..64 {
+            tex_px.push(((x * 3 + y * 5) % 256).to_u8())
+        }
+    }
+    let sky_px: Vec<u8> = Vec.with_capacity<u8>(64 * 64)
+    let sky_op: Vec<u8> = Vec.filled<u8>(64 * 64, 1)
+    for x in 0..64 {
+        for y in 0..64 {
+            sky_px.push(((x * 4 + y) % 256).to_u8())
+        }
+    }
+    let textures: Vec<Texture> = [
+        Texture { name: "STARTAN3", width: 64, height: 64, pixels: tex_px, opaque: tex_op },
+        Texture { name: "SKY1", width: 64, height: 64, pixels: sky_px, opaque: sky_op }
+    ]
+    let tex_index: Map<str, u64> = Map.new()
+    tex_index.insert("STARTAN3", 0)
+    tex_index.insert("SKY1", 1)
+
+    let flat_px: Vec<u8> = Vec.with_capacity<u8>(4096)
+    for i in 0..4096 {
+        flat_px.push(((i * 7) % 256).to_u8())
+    }
+    let flats: Vec<Flat> = [Flat { name: "FLOOR4_8", pixels: flat_px }]
+    let flat_index: Map<str, u64> = Map.new()
+    flat_index.insert("FLOOR4_8", 0)
+
+    // 16x32 asymmetric sprite patch (left half color 200, right half color 60) to verify flip
+    let spr_px: Vec<u8> = Vec.with_capacity<u8>(16 * 32)
+    let spr_op: Vec<u8> = Vec.filled<u8>(16 * 32, 1)
+    for x in 0..16 {
+        for _ in 0..32 {
+            spr_px.push(if x < 8 { 200 } else { 60 })
+        }
+    }
+    let sprites_store: Vec<Patch> = [
+        Patch { name: "POSSA1", width: 16, height: 32, left_offset: 8, top_offset: 32, pixels: spr_px, opaque: spr_op }
+    ]
+    let sprite_index: Map<str, u64> = Map.new()
+    sprite_index.insert("POSSA1", 0)
+
+    // 320x32 STBAR patch
+    let st_px: Vec<u8> = Vec.filled<u8>(320 * 32, 120)
+    let st_op: Vec<u8> = Vec.filled<u8>(320 * 32, 1)
+    let patches: Vec<Patch> = [
+        Patch { name: "STBAR", width: 320, height: 32, left_offset: 0, top_offset: 0, pixels: st_px, opaque: st_op }
+    ]
+    let patch_index: Map<str, u64> = Map.new()
+    patch_index.insert("STBAR", 0)
+
+    let palettes: Vec<Vec<Rgb>> = [pal.clone()]
+    let assets = AssetStore {
+        palette: pal
+        palettes
+        colormaps
+        has_colormap: true
+        textures
+        tex_index
+        flats
+        flat_index
+        sprites: sprites_store
+        sprite_index
+        sprite_lookup: Map.new()
+        patches
+        patch_index
+        sky_tex: .Some(1)
+    }
+
+    let heights = SectorHeights.from_map(map)
+    let weapon = RenderWeapon { sprite_name: "", bob_x: 0.0, bob_y: 0.0, flash_sprite: "" }
+    let hud = RenderHud {
+        health: 100
+        armor: 0
+        ammo: 50
+        weapon: 2
+        keys_mask: 0
+        pain_timer: 0
+        pickup_timer: 0
+        kills: 0
+        total_monsters: 1
+        level_name: "E1M1"
+    }
+    let scratch = RenderScratch.new()
+    let fb_no_spr = Framebuffer.new()
+    let fb_vis_spr = Framebuffer.new()
+    let fb_flip_spr = Framebuffer.new()
+    let fb_occ_spr = Framebuffer.new()
+
+    // Base render without sprites
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], weapon, hud, mut scratch, mut fb_no_spr)
+
+    // Sprite in front of central pillar (visible at y = -80)
+    let spr_front: Vec<RenderSprite> = [
+        RenderSprite { x: 0.0, y: -80.0, z: 0.0, sprite_name: "POSSA1", flip: false, light_override: -1 }
+    ]
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, spr_front, weapon, hud, mut scratch, mut fb_vis_spr)
+    assert fb_vis_spr.hash_fnv1a() != fb_no_spr.hash_fnv1a()
+
+    // Horizontally flipped sprite produces distinct pixels
+    let spr_flipped: Vec<RenderSprite> = [
+        RenderSprite { x: 0.0, y: -80.0, z: 0.0, sprite_name: "POSSA1", flip: true, light_override: -1 }
+    ]
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, spr_flipped, weapon, hud, mut scratch, mut fb_flip_spr)
+    assert fb_flip_spr.hash_fnv1a() != fb_vis_spr.hash_fnv1a()
+
+    // Sprite hidden BEHIND the solid central pillar (y = +80) must be completely occluded by zbuf!
+    let spr_behind: Vec<RenderSprite> = [
+        RenderSprite { x: 0.0, y: 80.0, z: 0.0, sprite_name: "POSSA1", flip: false, light_override: -1 }
+    ]
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, spr_behind, weapon, hud, mut scratch, mut fb_occ_spr)
+    assert fb_occ_spr.hash_fnv1a() == fb_no_spr.hash_fnv1a()
+
+    // Verify STBAR pixel at (10, 175) matches palette[120]
+    let p = (175 * SCREEN_W + 10) * 4
+    assert fb_no_spr.rgba[p] == 120
+}
