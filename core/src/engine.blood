@@ -2,6 +2,7 @@ namespace blooddoom
 
 pub struct Engine {
     wad: WadFile
+    assets: AssetStore
     map: MapData
     player: Player
     game: GameState
@@ -38,6 +39,7 @@ pub struct EngineStatus {
 
 pub fn Engine.from_wad_bytes(bytes: Vec<u8>) -> Engine fails { WadError } {
     let wad = parse_wad(bytes)?
+    let assets = AssetStore.from_wad(wad)
     let .Some(map_idx) = wad.find_first_map() else {
         fail WadError { message: "no playable map found in WAD" }
     }
@@ -45,8 +47,8 @@ pub fn Engine.from_wad_bytes(bytes: Vec<u8>) -> Engine fails { WadError } {
     let game = GameState.from_map(map)
     let player = spawn_player(map, game.sector_floors, game.sector_ceils)
     let fb = Framebuffer.new()
-    render_engine_frame(map, player, game, mut fb)
-    Engine { wad, map, player, game, fb, ticks: 0 }
+    render_engine_frame(map, assets, player, game, mut fb)
+    Engine { wad, assets, map, player, game, fb, ticks: 0 }
 }
 
 pub fn Engine.from_demo() -> Engine fails { WadError } {
@@ -54,7 +56,7 @@ pub fn Engine.from_demo() -> Engine fails { WadError } {
 }
 
 pub fn Engine.load_map_by_name(mut eng: Engine, name: str) -> () fails { WadError } {
-    let .Some(map_idx) = eng.wad.find_lump(name) else {
+    let .Some(map_idx) = eng.wad.find_map(name) else {
         fail WadError { message: "map '$name' not found in WAD" }
     }
     let map = eng.wad.load_map(map_idx)?
@@ -64,7 +66,7 @@ pub fn Engine.load_map_by_name(mut eng: Engine, name: str) -> () fails { WadErro
     eng.game = game
     eng.player = player
     eng.ticks = 0
-    render_engine_frame(eng.map, eng.player, eng.game, mut eng.fb)
+    render_engine_frame(eng.map, eng.assets, eng.player, eng.game, mut eng.fb)
 }
 
 pub fn Engine.step(mut eng: Engine, input_mask: u32) -> () {
@@ -83,7 +85,7 @@ pub fn Engine.step_ex(mut eng: Engine, input_mask: u32, turn_mrad: i32) -> () {
         reload_current_map(mut eng)
     }
 
-    render_engine_frame(eng.map, eng.player, eng.game, mut eng.fb)
+    render_engine_frame(eng.map, eng.assets, eng.player, eng.game, mut eng.fb)
 }
 
 priv fn advance_to_next_map(mut eng: Engine) -> () {
@@ -96,7 +98,7 @@ priv fn advance_to_next_map(mut eng: Engine) -> () {
     let prev_cur_weapon = eng.game.weapon.current
     let saved_sfx = eng.game.sound_events
 
-    if find_next_map_idx(eng.wad, eng.map.name) is .Some(next_idx) {
+    if eng.wad.find_next_map(eng.map.name) is .Some(next_idx) {
         let loaded: Option<MapData> = try {
             let m = eng.wad.load_map(next_idx)?
             .Some(m)
@@ -134,47 +136,8 @@ priv fn reload_current_map(mut eng: Engine) -> () {
     eng.player = fresh_player
 }
 
-/// Fallback next-map lookup (will delegate directly to `wad.find_next_map` once wad-assets merges).
-priv fn find_next_map_idx(w: WadFile, current: str) -> Option<u64> {
-    // Handle E<e>M<m> (e.g. E1M1 -> E1M2)
-    if current.len() == 4 && current.byte(0) == 'E' && current.byte(2) == 'M' {
-        let ep = current.byte(1)
-        let m = current.byte(3)
-        if m >= '1' && m < '9' {
-            let nb = std.bytes.Bytes.with_capacity(4)
-            nb.push_byte('E')
-            nb.push_byte(ep)
-            nb.push_byte('M')
-            nb.push_byte(m + 1)
-            let next_name = nb.to_str() ?? ""
-            if w.find_lump(next_name) is .Some(idx) {
-                return .Some(idx)
-            }
-        }
-    }
-    // Handle MAP<nn> (e.g. MAP01 -> MAP02)
-    if current.len() == 5 && current.starts_with("MAP") {
-        let d1 = current.byte(3)
-        let d2 = current.byte(4)
-        if d1 >= '0' && d1 <= '9' && d2 >= '0' && d2 <= '9' {
-            let num = (d1 - '0').to_u64() * 10 + (d2 - '0').to_u64() + 1
-            if num <= 99 {
-                let nb = std.bytes.Bytes.with_capacity(5)
-                let base_0: u64 = '0'
-                nb.push_str("MAP")
-                nb.push_byte((base_0 + num / 10).to_u8())
-                nb.push_byte((base_0 + num % 10).to_u8())
-                let next_name = nb.to_str() ?? ""
-                if w.find_lump(next_name) is .Some(idx) {
-                    return .Some(idx)
-                }
-            }
-        }
-    }
-    .None
-}
-
-priv fn render_engine_frame(map: MapData, player: Player, game: GameState, mut fb: Framebuffer) -> () {
+priv fn render_engine_frame(map: MapData, assets: AssetStore, player: Player, game: GameState, mut fb: Framebuffer) -> () {
+    let _ = assets
     let _ = game
     render_frame(map, player.x, player.y, player.view_z - PLAYER_EYE_HEIGHT, player.angle, mut fb)
 }

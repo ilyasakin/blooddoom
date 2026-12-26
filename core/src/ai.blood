@@ -881,6 +881,24 @@ pub fn mobj_is_fullbright(m: Mobj) -> bool {
     k == 44 || k == 45 || k == 46 || k == 55 || k == 56 || k == 57
 }
 
+/// Resolves `(sprite_lump_name, flip)` via `AssetStore.find_sprite_frame`, handling
+/// mirrored dual-rotation DOOM sprites (e.g. `POSSA2A8`, `SARGA2A8`) automatically.
+pub fn resolve_mobj_sprite(assets: AssetStore, m: Mobj, cam_x: f64, cam_y: f64) -> (str, bool) {
+    let raw = mobj_sprite_name_for_view(m, cam_x, cam_y)
+    if raw.len() >= 6 {
+        let prefix = raw[0..4].clone()
+        let frame = raw.byte(4)
+        let rot_ch = raw.byte(5)
+        let rot: u8 = if rot_ch >= '0' && rot_ch <= '8' { rot_ch - '0' } else { 0 }
+        if assets.find_sprite_frame(prefix, frame, rot) is .Some(sr) {
+            if sr.id < assets.sprites.len() {
+                return (assets.sprites[sr.id].name.clone(), sr.flip)
+            }
+        }
+    }
+    (raw, false)
+}
+
 /// Returns `(sprite_lump_name, rotated)` for a Mobj viewed from `(cam_x, cam_y)`.
 /// Example: `"POSSA1"` (or `"POSSA5"` from behind), `"POSSL0"` (corpse), `"BAR1A0"`, `"BEXPC0"`, `"MEDIA0"`.
 pub fn mobj_sprite_name_for_view(m: Mobj, cam_x: f64, cam_y: f64) -> str {
