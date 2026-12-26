@@ -1,0 +1,766 @@
+namespace blooddoom
+
+@derive(std.Json)
+priv struct SavedPlayer {
+    x: u64
+    y: u64
+    z: u64
+    prev_x: u64
+    prev_y: u64
+    prev_z: u64
+    prev_view_z: u64
+    prev_angle: u64
+    prev_bob_x: u64
+    prev_bob_y: u64
+    vx: u64
+    vy: u64
+    vz: u64
+    angle: u64
+    bob_phase: u64
+    bob_amp: u64
+    view_height: u64
+    delta_view_height: u64
+    view_z: u64
+    health: i32
+    ammo: i32
+    armor: i32
+    armor_type: u8
+    bullets: i32
+    shells: i32
+    rockets: i32
+    cells: i32
+    has_backpack: bool
+    weapons_owned: u8
+    keys_mask: u32
+    pain_timer: u32
+    pickup_timer: u32
+    use_cooldown: u32
+    alive: bool
+    death_timer: u32
+    invuln_timer: u32
+    berserk_active: bool
+    berserk_flash: u32
+    invis_timer: u32
+    radsuit_timer: u32
+    lightamp_timer: u32
+    has_allmap: bool
+    god_mode: bool
+    noclip: bool
+    damage_count: u32
+    bonus_count: u32
+    extra_light: i16
+    face_mode: u8
+    face_timer: u32
+    attack_down_tics: u32
+}
+
+@derive(Copy, std.Json)
+priv struct SavedWeapon {
+    current: u8
+    pending: u8
+    fire_timer: u32
+    flash_timer: u32
+    anim_frame: u8
+    raise_offset: u64
+    refire: u8
+    saw_idle: u8
+}
+
+@derive(Copy, std.Json)
+priv struct SavedLight {
+    sector: u64
+    kind: u8
+    max_light: i16
+    min_light: i16
+    count: i32
+    dark_time: i32
+    bright_time: i32
+    direction: i8
+}
+
+@derive(Copy, std.Json)
+priv struct SavedButton {
+    sidedef: u64
+    timer: u32
+}
+
+@derive(Copy, std.Json)
+priv struct SavedDoor {
+    sector: u64
+    state: u8
+    target_ceil: u64
+    base_ceil: u64
+    speed: u64
+    wait_ticks: u32
+    stay_open: bool
+    reopen_wait: u32
+}
+
+@derive(Copy, std.Json)
+priv struct SavedLift {
+    sector: u64
+    state: u8
+    low_floor: u64
+    high_floor: u64
+    speed: u64
+    wait_ticks: u32
+    perpetual: bool
+}
+
+@derive(Copy, std.Json)
+priv struct SavedFloor {
+    sector: u64
+    target_floor: u64
+    speed: u64
+    active: bool
+    change_special: i16
+}
+
+@derive(std.Json)
+priv struct SavedMobj {
+    kind: u16
+    category: u8
+    x: u64
+    y: u64
+    z: u64
+    vx: u64
+    vy: u64
+    vz: u64
+    angle: u64
+    radius: u64
+    height: u64
+    hp: i32
+    max_hp: i32
+    state: u8
+    state_timer: u32
+    attack_cd: u32
+    frame: u8
+    solid: bool
+    shootable: bool
+    active: bool
+    dropped: bool
+    owner_idx: i32
+    move_dir: u64
+    move_count: u32
+    ambush: bool
+    heard_sound: bool
+    fuzzy: bool
+    flying: bool
+    charging: bool
+    target_idx: i32
+    threshold: u32
+    owner_kind: u16
+}
+
+@derive(std.Json)
+priv struct SavedGame {
+    version: u32
+    map_name: str
+    ticks: u64
+    tick_count: u64
+    rng_state: u32
+    prev_input: u32
+    kills: u32
+    total_monsters: u32
+    secrets_found: u32
+    total_secrets: u32
+    boss_death_triggered: bool
+    automap_mode: u8
+    automap_zoom: u64
+    message: str
+    message_timer: u32
+    player: SavedPlayer
+    weapon: SavedWeapon
+    floors: Vec<u64>
+    ceils: Vec<u64>
+    sector_lights: Vec<i16>
+    sector_specials: Vec<i16>
+    switch_toggled: Vec<u8>
+    used_linedefs: Vec<u8>
+    mapped_linedefs: Vec<u8>
+    lights: Vec<SavedLight>
+    buttons: Vec<SavedButton>
+    doors: Vec<SavedDoor>
+    lifts: Vec<SavedLift>
+    floor_thinkers: Vec<SavedFloor>
+    mobjs: Vec<SavedMobj>
+}
+
+pub fn encode_engine_save(eng: Engine, mapped_linedefs: Vec<u8>) -> str {
+    let p = eng.player
+    let sp = SavedPlayer {
+        x: std.f64.to_bits(p.x)
+        y: std.f64.to_bits(p.y)
+        z: std.f64.to_bits(p.z)
+        prev_x: std.f64.to_bits(p.prev_x)
+        prev_y: std.f64.to_bits(p.prev_y)
+        prev_z: std.f64.to_bits(p.prev_z)
+        prev_view_z: std.f64.to_bits(p.prev_view_z)
+        prev_angle: std.f64.to_bits(p.prev_angle)
+        prev_bob_x: std.f64.to_bits(p.prev_bob_x)
+        prev_bob_y: std.f64.to_bits(p.prev_bob_y)
+        vx: std.f64.to_bits(p.vx)
+        vy: std.f64.to_bits(p.vy)
+        vz: std.f64.to_bits(p.vz)
+        angle: std.f64.to_bits(p.angle)
+        bob_phase: std.f64.to_bits(p.bob_phase)
+        bob_amp: std.f64.to_bits(p.bob_amp)
+        view_height: std.f64.to_bits(p.view_height)
+        delta_view_height: std.f64.to_bits(p.delta_view_height)
+        view_z: std.f64.to_bits(p.view_z)
+        health: p.health
+        ammo: p.ammo
+        armor: p.armor
+        armor_type: p.armor_type
+        bullets: p.bullets
+        shells: p.shells
+        rockets: p.rockets
+        cells: p.cells
+        has_backpack: p.has_backpack
+        weapons_owned: p.weapons_owned
+        keys_mask: p.keys_mask
+        pain_timer: p.pain_timer
+        pickup_timer: p.pickup_timer
+        use_cooldown: p.use_cooldown
+        alive: p.alive
+        death_timer: p.death_timer
+        invuln_timer: p.invuln_timer
+        berserk_active: p.berserk_active
+        berserk_flash: p.berserk_flash
+        invis_timer: p.invis_timer
+        radsuit_timer: p.radsuit_timer
+        lightamp_timer: p.lightamp_timer
+        has_allmap: p.has_allmap
+        god_mode: p.god_mode
+        noclip: p.noclip
+        damage_count: p.damage_count
+        bonus_count: p.bonus_count
+        extra_light: p.extra_light
+        face_mode: p.face_mode
+        face_timer: p.face_timer
+        attack_down_tics: p.attack_down_tics
+    }
+
+    let ws = eng.game.weapon
+    let sw = SavedWeapon {
+        current: ws.current
+        pending: ws.pending
+        fire_timer: ws.fire_timer
+        flash_timer: ws.flash_timer
+        anim_frame: ws.anim_frame
+        raise_offset: std.f64.to_bits(ws.raise_offset)
+        refire: ws.refire
+        saw_idle: ws.saw_idle
+    }
+
+    let floors: Vec<u64> = Vec.with_capacity<u64>(eng.game.heights.floors.len())
+    for f in eng.game.heights.floors {
+        floors.push(std.f64.to_bits(f))
+    }
+    let ceils: Vec<u64> = Vec.with_capacity<u64>(eng.game.heights.ceils.len())
+    for c in eng.game.heights.ceils {
+        ceils.push(std.f64.to_bits(c))
+    }
+
+    let lights: Vec<SavedLight> = Vec.with_capacity<SavedLight>(eng.game.lights.len())
+    for l in eng.game.lights {
+        lights.push(SavedLight {
+            sector: l.sector
+            kind: l.kind
+            max_light: l.max_light
+            min_light: l.min_light
+            count: l.count
+            dark_time: l.dark_time
+            bright_time: l.bright_time
+            direction: l.direction
+        })
+    }
+
+    let buttons: Vec<SavedButton> = Vec.with_capacity<SavedButton>(eng.game.buttons.len())
+    for b in eng.game.buttons {
+        buttons.push(SavedButton { sidedef: b.sidedef, timer: b.timer })
+    }
+
+    let doors: Vec<SavedDoor> = Vec.with_capacity<SavedDoor>(eng.game.doors.len())
+    for d in eng.game.doors {
+        doors.push(SavedDoor {
+            sector: d.sector
+            state: d.state
+            target_ceil: std.f64.to_bits(d.target_ceil)
+            base_ceil: std.f64.to_bits(d.base_ceil)
+            speed: std.f64.to_bits(d.speed)
+            wait_ticks: d.wait_ticks
+            stay_open: d.stay_open
+            reopen_wait: d.reopen_wait
+        })
+    }
+
+    let lifts: Vec<SavedLift> = Vec.with_capacity<SavedLift>(eng.game.lifts.len())
+    for l in eng.game.lifts {
+        lifts.push(SavedLift {
+            sector: l.sector
+            state: l.state
+            low_floor: std.f64.to_bits(l.low_floor)
+            high_floor: std.f64.to_bits(l.high_floor)
+            speed: std.f64.to_bits(l.speed)
+            wait_ticks: l.wait_ticks
+            perpetual: l.perpetual
+        })
+    }
+
+    let floor_thinkers: Vec<SavedFloor> = Vec.with_capacity<SavedFloor>(eng.game.floors.len())
+    for f in eng.game.floors {
+        floor_thinkers.push(SavedFloor {
+            sector: f.sector
+            target_floor: std.f64.to_bits(f.target_floor)
+            speed: std.f64.to_bits(f.speed)
+            active: f.active
+            change_special: f.change_special
+        })
+    }
+
+    let mobjs: Vec<SavedMobj> = Vec.with_capacity<SavedMobj>(eng.game.mobjs.len())
+    for m in eng.game.mobjs {
+        mobjs.push(SavedMobj {
+            kind: m.kind
+            category: m.category
+            x: std.f64.to_bits(m.x)
+            y: std.f64.to_bits(m.y)
+            z: std.f64.to_bits(m.z)
+            vx: std.f64.to_bits(m.vx)
+            vy: std.f64.to_bits(m.vy)
+            vz: std.f64.to_bits(m.vz)
+            angle: std.f64.to_bits(m.angle)
+            radius: std.f64.to_bits(m.radius)
+            height: std.f64.to_bits(m.height)
+            hp: m.hp
+            max_hp: m.max_hp
+            state: m.state
+            state_timer: m.state_timer
+            attack_cd: m.attack_cd
+            frame: m.frame
+            solid: m.solid
+            shootable: m.shootable
+            active: m.active
+            dropped: m.dropped
+            owner_idx: m.owner_idx
+            move_dir: std.f64.to_bits(m.move_dir)
+            move_count: m.move_count
+            ambush: m.ambush
+            heard_sound: m.heard_sound
+            fuzzy: m.fuzzy
+            flying: m.flying
+            charging: m.charging
+            target_idx: m.target_idx
+            threshold: m.threshold
+            owner_kind: m.owner_kind
+        })
+    }
+
+    let sg = SavedGame {
+        version: 1
+        map_name: eng.map.name.clone()
+        ticks: eng.ticks
+        tick_count: eng.game.tick_count
+        rng_state: eng.game.rng.state
+        prev_input: eng.game.prev_input
+        kills: eng.game.kills
+        total_monsters: eng.game.total_monsters
+        secrets_found: eng.game.secrets_found
+        total_secrets: eng.game.total_secrets
+        boss_death_triggered: eng.game.boss_death_triggered
+        automap_mode: eng.game.automap_mode
+        automap_zoom: std.f64.to_bits(eng.game.automap_zoom)
+        message: eng.game.message.clone()
+        message_timer: eng.game.message_timer
+        player: sp
+        weapon: sw
+        floors
+        ceils
+        sector_lights: eng.game.sector_lights.clone()
+        sector_specials: eng.game.sector_specials.clone()
+        switch_toggled: eng.game.switch_toggled.clone()
+        used_linedefs: eng.game.used_linedefs.clone()
+        mapped_linedefs: mapped_linedefs.clone()
+        lights
+        buttons
+        doors
+        lifts
+        floor_thinkers
+        mobjs
+    }
+    std.json.encode(sg)
+}
+
+/// Restores `eng` from `json` and returns the saved `mapped_linedefs` array.
+pub fn decode_engine_save(mut eng: Engine, json: str) -> Vec<u8> fails { WadError } {
+    let sg = try {
+        std.json.decode<SavedGame>(json)?
+    } catch {
+        std.json.Bad { .. } => fail WadError { message: "invalid save JSON" }
+    }
+    if sg.version != 1 {
+        fail WadError { message: "unsupported save version" }
+    }
+
+    // Load target map cleanly from current WAD
+    let .Some(map_idx) = eng.wad.find_map(sg.map_name) else {
+        fail WadError { message: "saved map '${sg.map_name}' not found in WAD" }
+    }
+    let map = eng.wad.load_map(map_idx)?
+    let game = GameState.from_map(map)
+
+    let n_sec = map.sectors.len()
+    if sg.floors.len() != n_sec || sg.ceils.len() != n_sec {
+        fail WadError { message: "save sector count mismatch for '${sg.map_name}'" }
+    }
+    for s in 0..n_sec {
+        game.heights.floors[s] = std.f64.from_bits(sg.floors[s])
+        game.heights.ceils[s] = std.f64.from_bits(sg.ceils[s])
+    }
+    if sg.sector_lights.len() == n_sec {
+        game.sector_lights = sg.sector_lights.clone()
+    }
+    if sg.sector_specials.len() == n_sec {
+        game.sector_specials = sg.sector_specials.clone()
+    }
+    if sg.switch_toggled.len() == map.sidedefs.len() {
+        game.switch_toggled = sg.switch_toggled.clone()
+    }
+    if sg.used_linedefs.len() == map.linedefs.len() {
+        game.used_linedefs = sg.used_linedefs.clone()
+    }
+
+    game.lights.clear()
+    for l in sg.lights {
+        game.lights.push(LightThinker {
+            sector: l.sector
+            kind: l.kind
+            max_light: l.max_light
+            min_light: l.min_light
+            count: l.count
+            dark_time: l.dark_time
+            bright_time: l.bright_time
+            direction: l.direction
+        })
+    }
+    game.buttons.clear()
+    for b in sg.buttons {
+        game.buttons.push(ButtonThinker { sidedef: b.sidedef, timer: b.timer })
+    }
+    game.doors.clear()
+    for d in sg.doors {
+        game.doors.push(DoorThinker {
+            sector: d.sector
+            state: d.state
+            target_ceil: std.f64.from_bits(d.target_ceil)
+            base_ceil: std.f64.from_bits(d.base_ceil)
+            speed: std.f64.from_bits(d.speed)
+            wait_ticks: d.wait_ticks
+            stay_open: d.stay_open
+            reopen_wait: d.reopen_wait
+        })
+    }
+    game.lifts.clear()
+    for l in sg.lifts {
+        game.lifts.push(LiftThinker {
+            sector: l.sector
+            state: l.state
+            low_floor: std.f64.from_bits(l.low_floor)
+            high_floor: std.f64.from_bits(l.high_floor)
+            speed: std.f64.from_bits(l.speed)
+            wait_ticks: l.wait_ticks
+            perpetual: l.perpetual
+        })
+    }
+    game.floors.clear()
+    for f in sg.floor_thinkers {
+        game.floors.push(FloorThinker {
+            sector: f.sector
+            target_floor: std.f64.from_bits(f.target_floor)
+            speed: std.f64.from_bits(f.speed)
+            active: f.active
+            change_special: f.change_special
+        })
+    }
+    game.mobjs.clear()
+    for m in sg.mobjs {
+        game.mobjs.push(Mobj {
+            kind: m.kind
+            category: m.category
+            x: std.f64.from_bits(m.x)
+            y: std.f64.from_bits(m.y)
+            z: std.f64.from_bits(m.z)
+            vx: std.f64.from_bits(m.vx)
+            vy: std.f64.from_bits(m.vy)
+            vz: std.f64.from_bits(m.vz)
+            angle: std.f64.from_bits(m.angle)
+            radius: std.f64.from_bits(m.radius)
+            height: std.f64.from_bits(m.height)
+            hp: m.hp
+            max_hp: m.max_hp
+            state: m.state
+            state_timer: m.state_timer
+            attack_cd: m.attack_cd
+            frame: m.frame
+            solid: m.solid
+            shootable: m.shootable
+            active: m.active
+            dropped: m.dropped
+            owner_idx: m.owner_idx
+            move_dir: std.f64.from_bits(m.move_dir)
+            move_count: m.move_count
+            ambush: m.ambush
+            heard_sound: m.heard_sound
+            fuzzy: m.fuzzy
+            flying: m.flying
+            charging: m.charging
+            target_idx: m.target_idx
+            threshold: m.threshold
+            owner_kind: m.owner_kind
+        })
+    }
+
+    let sw = sg.weapon
+    game.weapon = WeaponState {
+        current: sw.current
+        pending: sw.pending
+        fire_timer: sw.fire_timer
+        flash_timer: sw.flash_timer
+        anim_frame: sw.anim_frame
+        raise_offset: std.f64.from_bits(sw.raise_offset)
+        refire: sw.refire
+        saw_idle: sw.saw_idle
+    }
+    game.rng = DetRng { state: sg.rng_state }
+    game.prev_input = sg.prev_input
+    game.kills = sg.kills
+    game.total_monsters = sg.total_monsters
+    game.secrets_found = sg.secrets_found
+    game.total_secrets = sg.total_secrets
+    game.boss_death_triggered = sg.boss_death_triggered
+    game.automap_mode = sg.automap_mode
+    game.automap_zoom = clamp_f64(std.f64.from_bits(sg.automap_zoom), 0.25, 8.0)
+    game.message = sg.message.clone()
+    game.message_timer = sg.message_timer
+    game.tick_count = sg.tick_count
+    game.sound_events = 0
+    game.spatial_sfx.clear()
+
+    let sp = sg.player
+    let player = Player {
+        x: std.f64.from_bits(sp.x)
+        y: std.f64.from_bits(sp.y)
+        z: std.f64.from_bits(sp.z)
+        prev_x: std.f64.from_bits(sp.prev_x)
+        prev_y: std.f64.from_bits(sp.prev_y)
+        prev_z: std.f64.from_bits(sp.prev_z)
+        prev_view_z: std.f64.from_bits(sp.prev_view_z)
+        prev_angle: std.f64.from_bits(sp.prev_angle)
+        prev_bob_x: std.f64.from_bits(sp.prev_bob_x)
+        prev_bob_y: std.f64.from_bits(sp.prev_bob_y)
+        vx: std.f64.from_bits(sp.vx)
+        vy: std.f64.from_bits(sp.vy)
+        vz: std.f64.from_bits(sp.vz)
+        angle: std.f64.from_bits(sp.angle)
+        bob_phase: std.f64.from_bits(sp.bob_phase)
+        bob_amp: std.f64.from_bits(sp.bob_amp)
+        view_height: std.f64.from_bits(sp.view_height)
+        delta_view_height: std.f64.from_bits(sp.delta_view_height)
+        view_z: std.f64.from_bits(sp.view_z)
+        health: sp.health
+        ammo: sp.ammo
+        armor: sp.armor
+        armor_type: sp.armor_type
+        bullets: sp.bullets
+        shells: sp.shells
+        rockets: sp.rockets
+        cells: sp.cells
+        has_backpack: sp.has_backpack
+        weapons_owned: sp.weapons_owned
+        keys_mask: sp.keys_mask
+        pain_timer: sp.pain_timer
+        pickup_timer: sp.pickup_timer
+        use_cooldown: sp.use_cooldown
+        alive: sp.alive
+        death_timer: sp.death_timer
+        invuln_timer: sp.invuln_timer
+        berserk_active: sp.berserk_active
+        berserk_flash: sp.berserk_flash
+        invis_timer: sp.invis_timer
+        radsuit_timer: sp.radsuit_timer
+        lightamp_timer: sp.lightamp_timer
+        has_allmap: sp.has_allmap
+        god_mode: sp.god_mode
+        noclip: sp.noclip
+        damage_count: sp.damage_count
+        bonus_count: sp.bonus_count
+        extra_light: sp.extra_light
+        face_mode: sp.face_mode
+        face_timer: sp.face_timer
+        attack_down_tics: sp.attack_down_tics
+    }
+
+    eng.map = map
+    eng.game = game
+    eng.player = player
+    eng.ticks = sg.ticks
+    eng.pending_sfx.clear()
+    sg.mapped_linedefs
+}
+
+pub fn apply_cheat_code(mut eng: Engine, raw_code: str) -> str {
+    let code = to_upper_ascii(raw_code.trim())
+    if code == "IDDQD" {
+        eng.player.god_mode = !eng.player.god_mode
+        if eng.player.god_mode && eng.player.alive && eng.player.health < 100 {
+            eng.player.health = 100
+        }
+        let msg = if eng.player.god_mode { "Degreelessness Mode On" } else { "Degreelessness Mode Off" }
+        set_hud_message(mut eng.game, msg)
+        return msg
+    }
+    if code == "IDKFA" {
+        eng.player.weapons_owned = 255
+        eng.player.bullets = player_max_bullets(eng.player)
+        eng.player.shells = player_max_shells(eng.player)
+        eng.player.rockets = player_max_rockets(eng.player)
+        eng.player.cells = player_max_cells(eng.player)
+        eng.player.armor = 200
+        eng.player.armor_type = 2
+        eng.player.keys_mask = KEY_BLUE | KEY_YELLOW | KEY_RED | KEY_BLUE_SKULL | KEY_YELLOW_SKULL | KEY_RED_SKULL
+        eng.player.ammo = weapon_ammo(eng.player, eng.game.weapon.current)
+        let msg = "Very Happy Ammo Added"
+        set_hud_message(mut eng.game, msg)
+        return msg
+    }
+    if code == "IDFA" {
+        eng.player.weapons_owned = 255
+        eng.player.bullets = player_max_bullets(eng.player)
+        eng.player.shells = player_max_shells(eng.player)
+        eng.player.rockets = player_max_rockets(eng.player)
+        eng.player.cells = player_max_cells(eng.player)
+        eng.player.armor = 200
+        eng.player.armor_type = 2
+        eng.player.ammo = weapon_ammo(eng.player, eng.game.weapon.current)
+        let msg = "Ammo (no keys) Added"
+        set_hud_message(mut eng.game, msg)
+        return msg
+    }
+    if code == "IDCLIP" || code == "IDSPISPOPD" {
+        eng.player.noclip = !eng.player.noclip
+        let msg = if eng.player.noclip { "No Clipping Mode ON" } else { "No Clipping Mode OFF" }
+        set_hud_message(mut eng.game, msg)
+        return msg
+    }
+    if code == "IDDT" {
+        if eng.game.automap_mode == 0 || eng.game.automap_mode == 1 {
+            eng.game.automap_mode = 2
+        } else if eng.game.automap_mode == 2 {
+            eng.game.automap_mode = 3
+        } else {
+            eng.game.automap_mode = 1
+        }
+        return "IDDT"
+    }
+    if code == "IDCHOPPERS" {
+        eng.player.weapons_owned = eng.player.weapons_owned | weapon_owned_bit(WEAPON_CHAINSAW)
+        eng.game.weapon.pending = WEAPON_CHAINSAW
+        let msg = "... doesn't suck - GM"
+        set_hud_message(mut eng.game, msg)
+        return msg
+    }
+    if code == "IDBEHOLDV" {
+        eng.player.invuln_timer = if eng.player.invuln_timer > 0 { 0 } else { 1050 }
+        let msg = "Power-up Toggled"
+        set_hud_message(mut eng.game, msg)
+        return msg
+    }
+    if code == "IDBEHOLDS" {
+        if eng.player.berserk_active {
+            eng.player.berserk_active = false
+            eng.player.berserk_flash = 0
+        } else {
+            eng.player.berserk_active = true
+            eng.player.berserk_flash = 96
+            if eng.player.health < 100 { eng.player.health = 100 }
+        }
+        let msg = "Power-up Toggled"
+        set_hud_message(mut eng.game, msg)
+        return msg
+    }
+    if code == "IDBEHOLDI" {
+        eng.player.invis_timer = if eng.player.invis_timer > 0 { 0 } else { 2100 }
+        let msg = "Power-up Toggled"
+        set_hud_message(mut eng.game, msg)
+        return msg
+    }
+    if code == "IDBEHOLDR" {
+        eng.player.radsuit_timer = if eng.player.radsuit_timer > 0 { 0 } else { 2100 }
+        let msg = "Power-up Toggled"
+        set_hud_message(mut eng.game, msg)
+        return msg
+    }
+    if code == "IDBEHOLDA" {
+        eng.player.has_allmap = !eng.player.has_allmap
+        let msg = "Power-up Toggled"
+        set_hud_message(mut eng.game, msg)
+        return msg
+    }
+    if code == "IDBEHOLDL" {
+        eng.player.lightamp_timer = if eng.player.lightamp_timer > 0 { 0 } else { 4200 }
+        let msg = "Power-up Toggled"
+        set_hud_message(mut eng.game, msg)
+        return msg
+    }
+    if code.starts_with("IDCLEV") && code.len() == 8 {
+        let d1 = code.byte(6)
+        let d2 = code.byte(7)
+        if d1 >= '0' && d1 <= '9' && d2 >= '0' && d2 <= '9' {
+            // Try ExMy first (e.g. IDCLEV18 -> E1M8)
+            let exmy = format_cheat_exmy(d1, d2)
+            let ok_exmy = try {
+                eng.load_map_by_name(exmy)?
+                true
+            } catch {
+                WadError { .. } => false
+            }
+            if ok_exmy {
+                let msg = "Changing Level..."
+                set_hud_message(mut eng.game, msg)
+                return msg
+            }
+            // Try MAPxx (e.g. IDCLEV01 -> MAP01)
+            let mapxx = format_cheat_mapxx(d1, d2)
+            let ok_mapxx = try {
+                eng.load_map_by_name(mapxx)?
+                true
+            } catch {
+                WadError { .. } => false
+            }
+            if ok_mapxx {
+                let msg = "Changing Level..."
+                set_hud_message(mut eng.game, msg)
+                return msg
+            }
+        }
+    }
+    ""
+}
+
+priv fn format_cheat_exmy(ep: u8, mp: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_byte('E')
+    b.push_byte(ep)
+    b.push_byte('M')
+    b.push_byte(mp)
+    b.to_str() ?? ""
+}
+
+priv fn format_cheat_mapxx(d1: u8, d2: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(5)
+    b.push_str("MAP")
+    b.push_byte(d1)
+    b.push_byte(d2)
+    b.to_str() ?? ""
+}

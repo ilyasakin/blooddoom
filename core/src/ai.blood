@@ -6,6 +6,7 @@ pub const CAT_PICKUP: u8 = 2
 pub const CAT_BARREL: u8 = 3
 pub const CAT_DECOR: u8 = 4
 pub const CAT_PROJECTILE: u8 = 5
+pub const CAT_FX: u8 = 6
 
 // AI / Mobj state machine
 pub const AI_IDLE: u8 = 0
@@ -15,7 +16,7 @@ pub const AI_PAIN: u8 = 3
 pub const AI_DEAD: u8 = 4
 pub const AI_PROJECTILE: u8 = 5
 
-// Classic DOOM Thing type IDs
+// Classic DOOM Thing type IDs — Monsters & Barrel
 pub const MT_ZOMBIEMAN: u16 = 3004
 pub const MT_SHOTGUNGUY: u16 = 9
 pub const MT_IMP: u16 = 3001
@@ -23,10 +24,21 @@ pub const MT_DEMON: u16 = 3002
 pub const MT_SPECTRE: u16 = 58
 pub const MT_CACODEMON: u16 = 3005
 pub const MT_BARON: u16 = 3003
+pub const MT_LOST_SOUL: u16 = 3006
 pub const MT_BARREL: u16 = 2035
-pub const MT_FIREBALL: u16 = 9001
 
-// Pickups
+// Projectiles & Transient FX (internal IDs >= 9000)
+pub const MT_FIREBALL: u16 = 9001
+pub const MT_CACO_SHOT: u16 = 9002
+pub const MT_BARON_SHOT: u16 = 9003
+pub const MT_ROCKET: u16 = 9004
+pub const MT_PLASMA: u16 = 9005
+pub const MT_BFG: u16 = 9006
+pub const MT_PUFF: u16 = 9010
+pub const MT_BLOOD: u16 = 9011
+pub const MT_TFOG: u16 = 9012
+
+// Pickups: Keys, Health, Armor, Ammo, Weapons, Powerups
 pub const MT_BLUE_KEY: u16 = 5
 pub const MT_YELLOW_KEY: u16 = 6
 pub const MT_RED_KEY: u16 = 13
@@ -44,10 +56,20 @@ pub const MT_CLIP: u16 = 2007
 pub const MT_AMMO_BOX: u16 = 2048
 pub const MT_SHELLS: u16 = 2008
 pub const MT_SHELL_BOX: u16 = 2049
+pub const MT_ROCKET_AMMO: u16 = 2010
+pub const MT_ROCKET_BOX: u16 = 2046
+pub const MT_CELL_AMMO: u16 = 2047
+pub const MT_CELL_PACK: u16 = 17
 pub const MT_BACKPACK: u16 = 8
 pub const MT_SHOTGUN: u16 = 2001
 pub const MT_CHAINGUN: u16 = 2002
+pub const MT_ROCKET_LAUNCHER: u16 = 2003
+pub const MT_PLASMA_RIFLE: u16 = 2004
+pub const MT_CHAINSAW: u16 = 2005
+pub const MT_BFG9000: u16 = 2006
+pub const MT_INVULN: u16 = 2022
 pub const MT_BERSERK: u16 = 2023
+pub const MT_INVIS: u16 = 2024
 pub const MT_RADSUIT: u16 = 2025
 pub const MT_COMPMAP: u16 = 2026
 pub const MT_LIGHTAMP: u16 = 2045
@@ -77,6 +99,14 @@ pub struct Mobj {
     owner_idx: i32
     move_dir: f64
     move_count: u32
+    ambush: bool = false
+    heard_sound: bool = false
+    fuzzy: bool = false
+    flying: bool = false
+    charging: bool = false
+    target_idx: i32 = -1
+    threshold: u32 = 0
+    owner_kind: u16 = 0
 }
 
 pub fn spawn_mobjs(map: MapData, heights: SectorHeights) -> (Vec<Mobj>, u32) {
@@ -105,7 +135,10 @@ pub fn spawn_mobjs(map: MapData, heights: SectorHeights) -> (Vec<Mobj>, u32) {
         }
         let ang = wrap_angle(t.angle_deg.to_f64() * PI / 180.0)
         if make_mobj(t.kind, px, py, fl, ang, false) is .Some(m) {
-            if m.category == CAT_MONSTER {
+            if (t.flags & 8) != 0 {
+                m.ambush = true
+            }
+            if m.category == CAT_MONSTER && m.kind != MT_LOST_SOUL {
                 total_monsters += 1
             }
             out.push(m)
@@ -115,27 +148,31 @@ pub fn spawn_mobjs(map: MapData, heights: SectorHeights) -> (Vec<Mobj>, u32) {
 }
 
 pub fn make_mobj(kind: u16, x: f64, y: f64, z: f64, angle: f64, dropped: bool) -> Option<Mobj> {
-    // Monsters
     if kind == MT_ZOMBIEMAN {
-        return .Some(new_monster(kind, x, y, z, angle, 20.0, 56.0, 20))
+        return .Some(new_monster(kind, x, y, z, angle, 20.0, 56.0, 20, false, false))
     }
     if kind == MT_SHOTGUNGUY {
-        return .Some(new_monster(kind, x, y, z, angle, 20.0, 56.0, 30))
+        return .Some(new_monster(kind, x, y, z, angle, 20.0, 56.0, 30, false, false))
     }
     if kind == MT_IMP {
-        return .Some(new_monster(kind, x, y, z, angle, 20.0, 56.0, 60))
+        return .Some(new_monster(kind, x, y, z, angle, 20.0, 56.0, 60, false, false))
     }
-    if kind == MT_DEMON || kind == MT_SPECTRE {
-        return .Some(new_monster(kind, x, y, z, angle, 30.0, 56.0, 150))
+    if kind == MT_DEMON {
+        return .Some(new_monster(kind, x, y, z, angle, 30.0, 56.0, 150, false, false))
+    }
+    if kind == MT_SPECTRE {
+        return .Some(new_monster(kind, x, y, z, angle, 30.0, 56.0, 150, true, false))
     }
     if kind == MT_CACODEMON {
-        return .Some(new_monster(kind, x, y, z, angle, 31.0, 56.0, 400))
+        return .Some(new_monster(kind, x, y, z, angle, 31.0, 56.0, 400, false, true))
     }
     if kind == MT_BARON {
-        return .Some(new_monster(kind, x, y, z, angle, 24.0, 64.0, 1000))
+        return .Some(new_monster(kind, x, y, z, angle, 24.0, 64.0, 1000, false, false))
+    }
+    if kind == MT_LOST_SOUL {
+        return .Some(new_monster(kind, x, y, z, angle, 16.0, 56.0, 100, false, true))
     }
 
-    // Explosive barrel
     if kind == MT_BARREL {
         return .Some(Mobj {
             kind
@@ -165,7 +202,6 @@ pub fn make_mobj(kind: u16, x: f64, y: f64, z: f64, angle: f64, dropped: bool) -
         })
     }
 
-    // Pickups
     if is_pickup_kind(kind) {
         return .Some(Mobj {
             kind
@@ -195,7 +231,6 @@ pub fn make_mobj(kind: u16, x: f64, y: f64, z: f64, angle: f64, dropped: bool) -
         })
     }
 
-    // Static decorations (lamps, pillars, corpses, trees, torches)
     if is_decor_kind(kind) {
         let solid = is_solid_decor(kind)
         return .Some(Mobj {
@@ -229,7 +264,18 @@ pub fn make_mobj(kind: u16, x: f64, y: f64, z: f64, angle: f64, dropped: bool) -
     .None
 }
 
-priv fn new_monster(kind: u16, x: f64, y: f64, z: f64, angle: f64, radius: f64, height: f64, hp: i32) -> Mobj {
+priv fn new_monster(
+    kind: u16,
+    x: f64,
+    y: f64,
+    z: f64,
+    angle: f64,
+    radius: f64,
+    height: f64,
+    hp: i32,
+    fuzzy: bool,
+    flying: bool
+) -> Mobj {
     Mobj {
         kind
         category: CAT_MONSTER
@@ -255,7 +301,53 @@ priv fn new_monster(kind: u16, x: f64, y: f64, z: f64, angle: f64, radius: f64, 
         owner_idx: -1
         move_dir: angle
         move_count: 0
+        ambush: false
+        heard_sound: false
+        fuzzy
+        flying
+        charging: false
+        target_idx: -1
+        threshold: 0
+        owner_kind: 0
     }
+}
+
+pub fn spawn_transient_fx(mut game: GameState, kind: u16, x: f64, y: f64, z: f64) -> () {
+    let vz: f64 = if kind == MT_PUFF { 1.0 } else if kind == MT_BLOOD { -0.5 } else { 0.0 }
+    let fx = Mobj {
+        kind
+        category: CAT_FX
+        x
+        y
+        z
+        vx: 0.0
+        vy: 0.0
+        vz
+        angle: 0.0
+        radius: 4.0
+        height: 8.0
+        hp: 0
+        max_hp: 0
+        state: AI_IDLE
+        state_timer: 4
+        attack_cd: 0
+        frame: 0
+        solid: false
+        shootable: false
+        active: true
+        dropped: false
+        owner_idx: -1
+        move_dir: 0.0
+        move_count: 0
+    }
+    // Reuse inactive CAT_FX slot to keep mobj vector compact
+    for i in 0..game.mobjs.len() {
+        if !game.mobjs[i].active && game.mobjs[i].category == CAT_FX {
+            game.mobjs[i] = fx
+            return
+        }
+    }
+    game.mobjs.push(fx)
 }
 
 priv fn is_pickup_kind(kind: u16) -> bool {
@@ -265,8 +357,11 @@ priv fn is_pickup_kind(kind: u16) -> bool {
     kind == MT_HEALTH_BONUS || kind == MT_ARMOR_BONUS ||
     kind == MT_GREEN_ARMOR || kind == MT_BLUE_ARMOR ||
     kind == MT_CLIP || kind == MT_AMMO_BOX || kind == MT_SHELLS || kind == MT_SHELL_BOX ||
+    kind == MT_ROCKET_AMMO || kind == MT_ROCKET_BOX || kind == MT_CELL_AMMO || kind == MT_CELL_PACK ||
     kind == MT_BACKPACK || kind == MT_SHOTGUN || kind == MT_CHAINGUN ||
-    kind == MT_BERSERK || kind == MT_RADSUIT || kind == MT_COMPMAP || kind == MT_LIGHTAMP
+    kind == MT_ROCKET_LAUNCHER || kind == MT_PLASMA_RIFLE || kind == MT_CHAINSAW || kind == MT_BFG9000 ||
+    kind == MT_INVULN || kind == MT_BERSERK || kind == MT_INVIS || kind == MT_RADSUIT ||
+    kind == MT_COMPMAP || kind == MT_LIGHTAMP
 }
 
 priv fn is_decor_kind(kind: u16) -> bool {
@@ -276,9 +371,7 @@ priv fn is_decor_kind(kind: u16) -> bool {
     kind == 55 || kind == 56 || kind == 57 ||
     kind == 10 || kind == 12 || kind == 15 || kind == 18 || kind == 19 ||
     kind == 20 || kind == 21 || kind == 24 || kind == 25 || kind == 26 ||
-    kind == 27 || kind == 28 || kind == 29 || kind == 43 || kind == 47 || kind == 54 ||
-    kind == 2003 || kind == 2004 || kind == 2005 || kind == 2006 ||
-    kind == 2010 || kind == 2046 || kind == 2047 || kind == 17
+    kind == 27 || kind == 28 || kind == 29 || kind == 43 || kind == 47 || kind == 54
 }
 
 priv fn is_solid_decor(kind: u16) -> bool {
@@ -300,42 +393,73 @@ pub fn try_pickup_item(mut player: Player, mut game: GameState, idx: u64) -> boo
     }
     let k = m.kind
     let picked = false
+    let is_new_weapon = false
+    let is_weapon_pickup = false
+    let pickup_msg = ""
     let old_bullets = player.bullets
     let old_shells = player.shells
+    let old_rockets = player.rockets
+    let old_cells = player.cells
 
-    if k == MT_BLUE_KEY || k == MT_BLUE_SKULL {
+    if k == MT_BLUE_KEY {
         if (player.keys_mask & KEY_BLUE) == 0 {
             player.keys_mask = player.keys_mask | KEY_BLUE
             picked = true
+            pickup_msg = "Picked up a blue keycard."
         }
-    } else if k == MT_YELLOW_KEY || k == MT_YELLOW_SKULL {
+    } else if k == MT_YELLOW_KEY {
         if (player.keys_mask & KEY_YELLOW) == 0 {
             player.keys_mask = player.keys_mask | KEY_YELLOW
             picked = true
+            pickup_msg = "Picked up a yellow keycard."
         }
-    } else if k == MT_RED_KEY || k == MT_RED_SKULL {
+    } else if k == MT_RED_KEY {
         if (player.keys_mask & KEY_RED) == 0 {
             player.keys_mask = player.keys_mask | KEY_RED
             picked = true
+            pickup_msg = "Picked up a red keycard."
+        }
+    } else if k == MT_BLUE_SKULL {
+        if (player.keys_mask & KEY_BLUE_SKULL) == 0 {
+            player.keys_mask = player.keys_mask | KEY_BLUE_SKULL
+            picked = true
+            pickup_msg = "Picked up a blue skull key."
+        }
+    } else if k == MT_YELLOW_SKULL {
+        if (player.keys_mask & KEY_YELLOW_SKULL) == 0 {
+            player.keys_mask = player.keys_mask | KEY_YELLOW_SKULL
+            picked = true
+            pickup_msg = "Picked up a yellow skull key."
+        }
+    } else if k == MT_RED_SKULL {
+        if (player.keys_mask & KEY_RED_SKULL) == 0 {
+            player.keys_mask = player.keys_mask | KEY_RED_SKULL
+            picked = true
+            pickup_msg = "Picked up a red skull key."
         }
     } else if k == MT_STIMPACK {
         if player.health < 100 {
             player.health = if player.health + 10 > 100 { 100 } else { player.health + 10 }
             picked = true
+            pickup_msg = "Picked up a stimpack."
         }
     } else if k == MT_MEDIKIT {
         if player.health < 100 {
+            let low = player.health < 25
             player.health = if player.health + 25 > 100 { 100 } else { player.health + 25 }
             picked = true
+            pickup_msg = if low { "Picked up a medikit that you REALLY need!" } else { "Picked up a medikit." }
         }
     } else if k == MT_HEALTH_BONUS {
         if player.health < 200 {
             player.health += 1
         }
         picked = true
+        pickup_msg = "Picked up a health bonus."
     } else if k == MT_SOULSPHERE {
         player.health = if player.health + 100 > 200 { 200 } else { player.health + 100 }
         picked = true
+        pickup_msg = "Supercharge!"
     } else if k == MT_ARMOR_BONUS {
         if player.armor < 200 {
             player.armor += 1
@@ -344,17 +468,20 @@ pub fn try_pickup_item(mut player: Player, mut game: GameState, idx: u64) -> boo
             }
         }
         picked = true
+        pickup_msg = "Picked up an armor bonus."
     } else if k == MT_GREEN_ARMOR {
         if player.armor < 100 {
             player.armor = 100
             player.armor_type = 1
             picked = true
+            pickup_msg = "Picked up the armor."
         }
     } else if k == MT_BLUE_ARMOR {
         if player.armor < 200 {
             player.armor = 200
             player.armor_type = 2
             picked = true
+            pickup_msg = "Picked up the MegaArmor!"
         }
     } else if k == MT_CLIP {
         let max_b = player_max_bullets(player)
@@ -362,108 +489,389 @@ pub fn try_pickup_item(mut player: Player, mut game: GameState, idx: u64) -> boo
             let amt = if m.dropped { 5 } else { 10 }
             player.bullets = if player.bullets + amt > max_b { max_b } else { player.bullets + amt }
             picked = true
+            pickup_msg = "Picked up a clip."
         }
     } else if k == MT_AMMO_BOX {
         let max_b = player_max_bullets(player)
         if player.bullets < max_b {
             player.bullets = if player.bullets + 50 > max_b { max_b } else { player.bullets + 50 }
             picked = true
+            pickup_msg = "Picked up a box of bullets."
         }
     } else if k == MT_SHELLS {
         let max_s = player_max_shells(player)
         if player.shells < max_s {
             player.shells = if player.shells + 4 > max_s { max_s } else { player.shells + 4 }
             picked = true
+            pickup_msg = "Picked up 4 shotgun shells."
         }
     } else if k == MT_SHELL_BOX {
         let max_s = player_max_shells(player)
         if player.shells < max_s {
             player.shells = if player.shells + 20 > max_s { max_s } else { player.shells + 20 }
             picked = true
+            pickup_msg = "Picked up a box of shotgun shells."
+        }
+    } else if k == MT_ROCKET_AMMO {
+        let max_r = player_max_rockets(player)
+        if player.rockets < max_r {
+            player.rockets = if player.rockets + 1 > max_r { max_r } else { player.rockets + 1 }
+            picked = true
+            pickup_msg = "Picked up a rocket."
+        }
+    } else if k == MT_ROCKET_BOX {
+        let max_r = player_max_rockets(player)
+        if player.rockets < max_r {
+            player.rockets = if player.rockets + 5 > max_r { max_r } else { player.rockets + 5 }
+            picked = true
+            pickup_msg = "Picked up a box of rockets."
+        }
+    } else if k == MT_CELL_AMMO {
+        let max_c = player_max_cells(player)
+        if player.cells < max_c {
+            player.cells = if player.cells + 20 > max_c { max_c } else { player.cells + 20 }
+            picked = true
+            pickup_msg = "Picked up an energy cell."
+        }
+    } else if k == MT_CELL_PACK {
+        let max_c = player_max_cells(player)
+        if player.cells < max_c {
+            player.cells = if player.cells + 100 > max_c { max_c } else { player.cells + 100 }
+            picked = true
+            pickup_msg = "Picked up an energy cell pack."
         }
     } else if k == MT_BACKPACK {
         player.has_backpack = true
         let max_b = player_max_bullets(player)
         let max_s = player_max_shells(player)
+        let max_r = player_max_rockets(player)
+        let max_c = player_max_cells(player)
         player.bullets = if player.bullets + 10 > max_b { max_b } else { player.bullets + 10 }
         player.shells = if player.shells + 4 > max_s { max_s } else { player.shells + 4 }
+        player.rockets = if player.rockets + 1 > max_r { max_r } else { player.rockets + 1 }
+        player.cells = if player.cells + 20 > max_c { max_c } else { player.cells + 20 }
         picked = true
+        pickup_msg = "Picked up a backpack full of ammo!"
+    } else if k == MT_CHAINSAW {
+        let bit = weapon_owned_bit(WEAPON_CHAINSAW)
+        let had = (player.weapons_owned & bit) != 0
+        if !had {
+            player.weapons_owned = player.weapons_owned | bit
+            game.weapon.pending = WEAPON_CHAINSAW
+            picked = true
+            is_new_weapon = true
+            is_weapon_pickup = true
+            pickup_msg = "A chainsaw! Find some meat!"
+        }
     } else if k == MT_SHOTGUN {
-        let had = (player.weapons_owned & (1 << 3)) != 0
+        let bit = weapon_owned_bit(WEAPON_SHOTGUN)
+        let had = (player.weapons_owned & bit) != 0
         let amt = if m.dropped { 4 } else { 8 }
         let max_s = player_max_shells(player)
         if !had || player.shells < max_s {
-            player.weapons_owned = player.weapons_owned | (1 << 3)
+            player.weapons_owned = player.weapons_owned | bit
             player.shells = if player.shells + amt > max_s { max_s } else { player.shells + amt }
             if !had {
                 game.weapon.pending = WEAPON_SHOTGUN
+                is_new_weapon = true
             }
             picked = true
+            is_weapon_pickup = true
+            pickup_msg = "You got the shotgun!"
         }
     } else if k == MT_CHAINGUN {
-        let had = (player.weapons_owned & (1 << 4)) != 0
+        let bit = weapon_owned_bit(WEAPON_CHAINGUN)
+        let had = (player.weapons_owned & bit) != 0
         let amt = if m.dropped { 10 } else { 20 }
         let max_b = player_max_bullets(player)
         if !had || player.bullets < max_b {
-            player.weapons_owned = player.weapons_owned | (1 << 4)
+            player.weapons_owned = player.weapons_owned | bit
             player.bullets = if player.bullets + amt > max_b { max_b } else { player.bullets + amt }
             if !had {
                 game.weapon.pending = WEAPON_CHAINGUN
+                is_new_weapon = true
             }
             picked = true
+            is_weapon_pickup = true
+            pickup_msg = "You got the chaingun!"
         }
+    } else if k == MT_ROCKET_LAUNCHER {
+        let bit = weapon_owned_bit(WEAPON_ROCKET)
+        let had = (player.weapons_owned & bit) != 0
+        let max_r = player_max_rockets(player)
+        if !had || player.rockets < max_r {
+            player.weapons_owned = player.weapons_owned | bit
+            player.rockets = if player.rockets + 2 > max_r { max_r } else { player.rockets + 2 }
+            if !had {
+                game.weapon.pending = WEAPON_ROCKET
+                is_new_weapon = true
+            }
+            picked = true
+            is_weapon_pickup = true
+            pickup_msg = "You got the rocket launcher!"
+        }
+    } else if k == MT_PLASMA_RIFLE {
+        let bit = weapon_owned_bit(WEAPON_PLASMA)
+        let had = (player.weapons_owned & bit) != 0
+        let max_c = player_max_cells(player)
+        if !had || player.cells < max_c {
+            player.weapons_owned = player.weapons_owned | bit
+            player.cells = if player.cells + 40 > max_c { max_c } else { player.cells + 40 }
+            if !had {
+                game.weapon.pending = WEAPON_PLASMA
+                is_new_weapon = true
+            }
+            picked = true
+            is_weapon_pickup = true
+            pickup_msg = "You got the plasma gun!"
+        }
+    } else if k == MT_BFG9000 {
+        let bit = weapon_owned_bit(WEAPON_BFG)
+        let had = (player.weapons_owned & bit) != 0
+        let max_c = player_max_cells(player)
+        if !had || player.cells < max_c {
+            player.weapons_owned = player.weapons_owned | bit
+            player.cells = if player.cells + 40 > max_c { max_c } else { player.cells + 40 }
+            if !had {
+                game.weapon.pending = WEAPON_BFG
+                is_new_weapon = true
+            }
+            picked = true
+            is_weapon_pickup = true
+            pickup_msg = "You got the BFG9000! Oh, yes."
+        }
+    } else if k == MT_INVULN {
+        player.invuln_timer = 1050 // 30s
+        picked = true
+        pickup_msg = "Invulnerability!"
     } else if k == MT_BERSERK {
         if player.health < 100 {
             player.health = 100
         }
+        player.berserk_active = true
+        player.berserk_flash = 96
+        if game.weapon.current != WEAPON_FIST {
+            game.weapon.pending = WEAPON_FIST
+        }
         picked = true
-    } else if k == MT_RADSUIT || k == MT_COMPMAP || k == MT_LIGHTAMP {
+        pickup_msg = "Berserk!"
+    } else if k == MT_INVIS {
+        player.invis_timer = 2100 // 60s
         picked = true
+        pickup_msg = "Partial Invisibility"
+    } else if k == MT_RADSUIT {
+        player.radsuit_timer = 2100 // 60s
+        picked = true
+        pickup_msg = "Radiation Shielding Suit"
+    } else if k == MT_COMPMAP {
+        if !player.has_allmap {
+            player.has_allmap = true
+            picked = true
+            pickup_msg = "Computer Area Map"
+        }
+    } else if k == MT_LIGHTAMP {
+        player.lightamp_timer = 4200 // 120s
+        picked = true
+        pickup_msg = "Light Amplification Visor"
     }
 
     if picked {
         // Classic DOOM P_GiveAmmo: auto-switch off Fist when picking up ammo from 0
         if game.weapon.current == WEAPON_FIST && game.weapon.pending == 0 {
             if old_bullets == 0 && player.bullets > 0 {
-                game.weapon.pending = if (player.weapons_owned & (1 << 4)) != 0 {
+                game.weapon.pending = if (player.weapons_owned & weapon_owned_bit(WEAPON_CHAINGUN)) != 0 {
                     WEAPON_CHAINGUN
                 } else {
                     WEAPON_PISTOL
                 }
-            } else if old_shells == 0 && player.shells > 0 && (player.weapons_owned & (1 << 3)) != 0 {
+            } else if old_shells == 0 && player.shells > 0 && (player.weapons_owned & weapon_owned_bit(WEAPON_SHOTGUN)) != 0 {
                 game.weapon.pending = WEAPON_SHOTGUN
+            } else if old_cells == 0 && player.cells > 0 && (player.weapons_owned & weapon_owned_bit(WEAPON_PLASMA)) != 0 {
+                game.weapon.pending = WEAPON_PLASMA
+            } else if old_rockets == 0 && player.rockets > 0 && (player.weapons_owned & weapon_owned_bit(WEAPON_ROCKET)) != 0 {
+                game.weapon.pending = WEAPON_ROCKET
             }
         }
         player.ammo = weapon_ammo(player, game.weapon.current)
         m.active = false
         game.mobjs[idx] = m
         player.pickup_timer = 10
+        player.bonus_count = if player.bonus_count + 6 > 32 { 32 } else { player.bonus_count + 6 }
+        if is_new_weapon {
+            // Vanilla Doomguy Evil Grin triggers ONLY on new weapon acquisition!
+            player.face_mode = FACE_EVIL_GRIN
+            player.face_timer = 70
+        }
+        if !pickup_msg.is_empty() {
+            set_hud_message(mut game, pickup_msg)
+        }
         game.sound_events = game.sound_events | SFX_PICKUP
+        emit_player_sfx(mut game, if is_weapon_pickup { SFX_ID_WPNUP } else { SFX_ID_ITEMUP })
     }
     picked
 }
 
-pub fn alert_monsters(map: MapData, player: Player, mut game: GameState, range: f64) -> () {
-    let r2 = range * range
+/// Vanilla DOOM `P_RecursiveSound`: floods gunshot noise across open two-sided sectors,
+/// honoring the 2-line `ML_SOUNDBLOCK` rule and `MTF_AMBUSH` (deaf monsters wait for LOS).
+pub fn propagate_sound_alert(map: MapData, player: Player, mut game: GameState) -> () {
+    let n_sec = map.sectors.len()
+    if n_sec == 0 {
+        return
+    }
+    let .Some(start_sec) = sector_at(map, player.x, player.y) else {
+        return
+    }
+    if start_sec >= n_sec {
+        return
+    }
+
+    // BFS over sectors with sound-block count (0 = unblocked, 1 = crossed 1 ML_SOUNDBLOCK, 2 = stopped)
+    let blocks = Vec.filled<u8>(n_sec, 255)
+    let queue_sec: Vec<u64> = []
+    blocks[start_sec] = 0
+    queue_sec.push(start_sec)
+
+    let head: u64 = 0
+    while head < queue_sec.len() {
+        let cur = queue_sec[head]
+        head += 1
+        let cur_b = blocks[cur]
+        if cur_b >= 2 {
+            continue
+        }
+        for ld in map.linedefs {
+            if ld.left_sidedef == 65535 || ld.left_sidedef.to_u64() >= map.sidedefs.len() {
+                continue
+            }
+            if ld.right_sidedef == 65535 || ld.right_sidedef.to_u64() >= map.sidedefs.len() {
+                continue
+            }
+            let fs = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_u64()
+            let bs = map.sidedefs[ld.left_sidedef.to_u64()].sector.to_u64()
+            let other: u64 = if fs == cur && bs != cur {
+                bs
+            } else if bs == cur && fs != cur {
+                fs
+            } else {
+                continue
+            }
+            if other >= n_sec || fs >= game.heights.floors.len() || bs >= game.heights.floors.len() {
+                continue
+            }
+            // Closed doors / sealed sectors stop sound
+            let open_top = min_f64(game.heights.ceils[fs], game.heights.ceils[bs])
+            let open_bot = max_f64(game.heights.floors[fs], game.heights.floors[bs])
+            if open_top <= open_bot {
+                continue
+            }
+            let next_b: u8 = if (ld.flags & ML_SOUNDBLOCK) != 0 { cur_b + 1 } else { cur_b }
+            if next_b < 2 && next_b < blocks[other] {
+                blocks[other] = next_b
+                queue_sec.push(other)
+            }
+        }
+    }
+
+    // Wake non-ambush monsters in reached sectors; mark ambush monsters as heard_sound
     for i in 0..game.mobjs.len() {
         let m = game.mobjs[i]
         if !m.active || m.category != CAT_MONSTER || m.state != AI_IDLE || m.hp <= 0 {
             continue
         }
-        let dx = player.x - m.x
-        let dy = player.y - m.y
-        if dx * dx + dy * dy <= r2 {
-            if line_of_sight_with_heights(map, game.heights, m.x, m.y, player.x, player.y) {
-                m.state = AI_CHASE
-                m.state_timer = 6
-                game.mobjs[i] = m
-                game.sound_events = game.sound_events | SFX_MONSTER_SIGHT
+        if sector_at(map, m.x, m.y) is .Some(ms) {
+            if ms < n_sec && blocks[ms] < 2 {
+                if m.ambush {
+                    m.heard_sound = true
+                    game.mobjs[i] = m
+                } else {
+                    let mk = m.kind
+                    let mx = m.x
+                    let my = m.y
+                    m.state = AI_CHASE
+                    m.state_timer = 6
+                    m.target_idx = -1
+                    game.mobjs[i] = m
+                    game.sound_events = game.sound_events | SFX_MONSTER_SIGHT
+                    let sfx_id = monster_sight_sfx(mk, mut game.rng)
+                    emit_spatial_sfx(player, mut game, sfx_id, mx, my, 1 + i.to_u32())
+                }
             }
         }
     }
 }
 
+priv fn monster_pain_chance(kind: u16) -> u32 {
+    if kind == MT_ZOMBIEMAN { return 200 }
+    if kind == MT_SHOTGUNGUY { return 170 }
+    if kind == MT_IMP { return 200 }
+    if kind == MT_DEMON || kind == MT_SPECTRE { return 180 }
+    if kind == MT_CACODEMON { return 128 }
+    if kind == MT_BARON { return 50 }
+    if kind == MT_LOST_SOUL { return 256 }
+    180
+}
+
+priv fn monster_mass(kind: u16) -> f64 {
+    if kind == MT_BARON { return 1000.0 }
+    if kind == MT_DEMON || kind == MT_SPECTRE || kind == MT_CACODEMON { return 400.0 }
+    if kind == MT_LOST_SOUL { return 50.0 }
+    100.0
+}
+
+priv fn monster_sight_sfx(kind: u16, mut rng: DetRng) -> u8 {
+    if kind == MT_ZOMBIEMAN || kind == MT_SHOTGUNGUY {
+        let r = rng.next_u8() % 3
+        if r == 0 { return SFX_ID_POSIT1 }
+        if r == 1 { return SFX_ID_POSIT2 }
+        return SFX_ID_POSIT3
+    }
+    if kind == MT_IMP {
+        return if (rng.next_u8() & 1) == 0 { SFX_ID_BGSIT1 } else { SFX_ID_BGSIT2 }
+    }
+    if kind == MT_DEMON || kind == MT_SPECTRE { return SFX_ID_SGTSIT }
+    if kind == MT_CACODEMON { return SFX_ID_CACSIT }
+    if kind == MT_BARON { return SFX_ID_BRSSIT }
+    0
+}
+
+priv fn monster_pain_sfx(kind: u16) -> u8 {
+    if kind == MT_DEMON || kind == MT_SPECTRE || kind == MT_CACODEMON || kind == MT_BARON || kind == MT_LOST_SOUL {
+        return SFX_ID_DMPAIN
+    }
+    SFX_ID_POPAIN
+}
+
+priv fn monster_death_sfx(kind: u16, mut rng: DetRng) -> u8 {
+    if kind == MT_ZOMBIEMAN || kind == MT_SHOTGUNGUY {
+        let r = rng.next_u8() % 3
+        if r == 0 { return SFX_ID_PODTH1 }
+        if r == 1 { return SFX_ID_PODTH2 }
+        return SFX_ID_PODTH3
+    }
+    if kind == MT_IMP {
+        return if (rng.next_u8() & 1) == 0 { SFX_ID_BGDTH1 } else { SFX_ID_BGDTH2 }
+    }
+    if kind == MT_DEMON || kind == MT_SPECTRE { return SFX_ID_SGTDTH }
+    if kind == MT_CACODEMON { return SFX_ID_CACDTH }
+    if kind == MT_BARON { return SFX_ID_BRSDTH }
+    if kind == MT_LOST_SOUL { return SFX_ID_FIRXPL }
+    SFX_ID_PODTH1
+}
+
 pub fn damage_mobj(map: MapData, mut player: Player, mut game: GameState, idx: u64, dmg: i32) -> () {
+    damage_mobj_from(map, mut player, mut game, idx, dmg, -1, player.x, player.y)
+}
+
+pub fn damage_mobj_from(
+    map: MapData,
+    mut player: Player,
+    mut game: GameState,
+    idx: u64,
+    dmg: i32,
+    attacker_idx: i32,
+    src_x: f64,
+    src_y: f64
+) -> () {
     if idx >= game.mobjs.len() || dmg <= 0 {
         return
     }
@@ -472,6 +880,19 @@ pub fn damage_mobj(map: MapData, mut player: Player, mut game: GameState, idx: u
         return
     }
     m.hp -= dmg
+
+    // Apply damage knockback thrust (vanilla P_DamageMobj)
+    if m.category == CAT_MONSTER {
+        let dx = m.x - src_x
+        let dy = m.y - src_y
+        let d = det_sqrt(dx * dx + dy * dy)
+        if d > 0.001 {
+            let thrust = min_f64(dmg.to_f64() * 12.5 / monster_mass(m.kind), 14.0)
+            m.vx = clamp_f64(m.vx + (dx / d) * thrust, -16.0, 16.0)
+            m.vy = clamp_f64(m.vy + (dy / d) * thrust, -16.0, 16.0)
+        }
+    }
+
     if m.hp <= 0 {
         let m_cat = m.category
         let m_kind = m.kind
@@ -484,14 +905,20 @@ pub fn damage_mobj(map: MapData, mut player: Player, mut game: GameState, idx: u
         m.frame = 0
         m.solid = false
         m.shootable = false
+        m.charging = false
         game.mobjs[idx] = m
 
         if m_cat == CAT_BARREL {
             game.sound_events = game.sound_events | SFX_BARREL_EXPLODE
+            emit_spatial_sfx(player, mut game, SFX_ID_BAREXP, m_x, m_y, 1 + idx.to_u32())
             apply_splash_damage(map, mut player, mut game, m_x, m_y, 128, 128.0, idx.to_i64())
         } else if m_cat == CAT_MONSTER {
-            game.kills += 1
+            if m_kind != MT_LOST_SOUL {
+                game.kills += 1
+            }
             game.sound_events = game.sound_events | SFX_MONSTER_DEATH
+            let dsfx = monster_death_sfx(m_kind, mut game.rng)
+            emit_spatial_sfx(player, mut game, dsfx, m_x, m_y, 1 + idx.to_u32())
             // Loot drops (classic DOOM)
             if m_kind == MT_ZOMBIEMAN {
                 if make_mobj(MT_CLIP, m_x, m_y, m_z, 0.0, true) is .Some(drop) {
@@ -501,16 +928,59 @@ pub fn damage_mobj(map: MapData, mut player: Player, mut game: GameState, idx: u
                 if make_mobj(MT_SHOTGUN, m_x, m_y, m_z, 0.0, true) is .Some(drop) {
                     game.mobjs.push(drop)
                 }
+            } else if m_kind == MT_BARON {
+                // Vanilla A_BossDeath on E1M8: when ALL Barons die, lower tag-666 sectors!
+                check_e1m8_boss_death(map, player, mut game)
             }
         }
     } else {
         if m.category == CAT_MONSTER {
-            m.state = AI_PAIN
-            m.state_timer = 6
-            game.sound_events = game.sound_events | SFX_MONSTER_PAIN
+            // Wake / infight target switching
+            if attacker_idx != idx.to_i32() {
+                if attacker_idx < 0 {
+                    if m.threshold == 0 || m.state == AI_IDLE {
+                        m.target_idx = -1
+                    }
+                } else if attacker_idx.to_u64() < game.mobjs.len() {
+                    let att = game.mobjs[attacker_idx.to_u64()]
+                    if att.active && att.hp > 0 && att.category == CAT_MONSTER && att.kind != m.kind {
+                        m.target_idx = attacker_idx
+                        m.threshold = 100
+                    }
+                }
+                if m.state == AI_IDLE {
+                    m.state = AI_CHASE
+                    m.state_timer = 4
+                }
+            }
+            // Real per-species vanilla painchance (out of 256)!
+            let pc = monster_pain_chance(m.kind)
+            if game.rng.next_u8().to_u32() < pc {
+                m.state = AI_PAIN
+                m.state_timer = 6
+                m.charging = false
+                game.sound_events = game.sound_events | SFX_MONSTER_PAIN
+                emit_spatial_sfx(player, mut game, monster_pain_sfx(m.kind), m.x, m.y, 1 + idx.to_u32())
+            }
         }
         game.mobjs[idx] = m
     }
+}
+
+priv fn check_e1m8_boss_death(map: MapData, player: Player, mut game: GameState) -> () {
+    if game.boss_death_triggered {
+        return
+    }
+    if to_upper_ascii(map.name) != "E1M8" {
+        return
+    }
+    for m in game.mobjs {
+        if m.active && m.kind == MT_BARON && m.hp > 0 {
+            return
+        }
+    }
+    game.boss_death_triggered = true
+    trigger_boss_tag666_lower(map, player, mut game)
 }
 
 pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
@@ -518,6 +988,10 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
     for i in 0..n {
         let m = game.mobjs[i]
         if !m.active {
+            continue
+        }
+        if m.category == CAT_FX {
+            step_transient_fx(mut game, i)
             continue
         }
         if m.category == CAT_PROJECTILE {
@@ -536,12 +1010,9 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
                     }
                 }
                 game.mobjs[i] = m
-            } else {
-                // Subtle animated green ooze bubbling on barrels
-                if (game.tick_count % 12) == 0 {
-                    m.frame = if m.frame == 0 { 1 } else { 0 }
-                    game.mobjs[i] = m
-                }
+            } else if (game.tick_count % 12) == 0 {
+                m.frame = if m.frame == 0 { 1 } else { 0 }
+                game.mobjs[i] = m
             }
             continue
         }
@@ -549,12 +1020,41 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
             continue
         }
 
-        // Keep monster resting on dynamic sector floor
-        let (fl, _) = game_floor_ceil_at(map, game.heights, m.x, m.y)
-        m.z = fl
+        // Apply knockback velocity with friction
+        if abs_f64(m.vx) > 0.1 || abs_f64(m.vy) > 0.1 {
+            if !m.charging {
+                let kx = m.x + m.vx
+                let ky = m.y + m.vy
+                if !collides_world(map, game.heights, kx, m.y, m.z, m.radius, m.height, true) {
+                    m.x = kx
+                } else {
+                    m.vx = 0.0
+                }
+                if !collides_world(map, game.heights, m.x, ky, m.z, m.radius, m.height, true) {
+                    m.y = ky
+                } else {
+                    m.vy = 0.0
+                }
+                m.vx = m.vx * DOOM_FRICTION
+                m.vy = m.vy * DOOM_FRICTION
+                if abs_f64(m.vx) < 0.1 { m.vx = 0.0 }
+                if abs_f64(m.vy) < 0.1 { m.vy = 0.0 }
+            }
+        }
+
+        // Floor / flying height maintenance
+        let (fl, ce) = game_floor_ceil_at(map, game.heights, m.x, m.y)
+        if !m.flying || m.state == AI_DEAD {
+            m.z = fl
+        } else {
+            if m.z < fl { m.z = fl }
+            if m.z + m.height > ce && ce - m.height >= fl {
+                m.z = ce - m.height
+            }
+        }
 
         if m.state == AI_DEAD {
-            let max_death_frame: u8 = if m.kind == MT_DEMON || m.kind == MT_SPECTRE { 5 } else { 4 }
+            let max_death_frame = monster_max_death_frame(m.kind)
             if m.frame < max_death_frame {
                 if m.state_timer > 0 {
                     m.state_timer -= 1
@@ -562,35 +1062,143 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
                     m.frame += 1
                     m.state_timer = 6
                 }
+            } else if m.kind == MT_LOST_SOUL {
+                // Lost Souls explode and vanish completely
+                m.active = false
             }
             game.mobjs[i] = m
             continue
         }
 
-        if !player.alive {
+        if m.threshold > 0 {
+            m.threshold -= 1
+        }
+        if m.attack_cd > 0 {
+            m.attack_cd -= 1
+        }
+
+        // Lost Soul charging flight!
+        if m.charging {
+            let old_x = m.x
+            let old_y = m.y
+            let nx = m.x + m.vx
+            let ny = m.y + m.vy
+            let nz = clamp_f64(m.z + m.vz, fl, max_f64(fl, ce - m.height))
+            let hit_wall = collides_world(map, game.heights, nx, ny, nz, m.radius, m.height, false)
+            if hit_wall {
+                m.charging = false
+                m.vx = 0.0
+                m.vy = 0.0
+                m.vz = 0.0
+                m.state = AI_CHASE
+                m.attack_cd = 28
+                game.mobjs[i] = m
+                continue
+            }
+            m.x = nx
+            m.y = ny
+            m.z = nz
+            // Check player collision during Lost Soul charge
+            let pdx = player.x - m.x
+            let pdy = player.y - m.y
+            let prr = PLAYER_RADIUS + m.radius + 2.0
+            if player.alive && pdx * pdx + pdy * pdy <= prr * prr {
+                let dmg = 3 * game.rng.next_range(1, 8)
+                damage_player_from(mut player, mut game, dmg, true, old_x, old_y)
+                m.charging = false
+                m.vx = 0.0
+                m.vy = 0.0
+                m.vz = 0.0
+                m.state = AI_CHASE
+                m.attack_cd = 32
+                game.mobjs[i] = m
+                continue
+            }
+            // Check monster collision during charge
+            let hit_other = for j in 0..game.mobjs.len() {
+                if j == i { continue }
+                let t = game.mobjs[j]
+                if !t.active || !t.shootable || t.hp <= 0 { continue }
+                let dx = t.x - m.x
+                let dy = t.y - m.y
+                let rr = t.radius + m.radius
+                if dx * dx + dy * dy <= rr * rr {
+                    if t.kind != MT_LOST_SOUL {
+                        let dmg = 3 * game.rng.next_range(1, 8)
+                        game.mobjs[i] = m
+                        damage_mobj_from(map, mut player, mut game, j, dmg, i.to_i32(), old_x, old_y)
+                        m = game.mobjs[i]
+                    }
+                    m.charging = false
+                    m.vx = 0.0
+                    m.vy = 0.0
+                    m.vz = 0.0
+                    m.state = AI_CHASE
+                    m.attack_cd = 32
+                    break true
+                }
+            } else {
+                false
+            }
+            if !hit_other && (game.tick_count % 4) == 0 {
+                m.frame = if m.frame == 0 { 1 } else { 0 }
+            }
+            game.mobjs[i] = m
+            continue
+        }
+
+        // Resolve active target (infighting monster or player)
+        let tgt_x = player.x
+        let tgt_y = player.y
+        let tgt_z = player.z
+        let tgt_r = PLAYER_RADIUS
+        let tgt_alive = player.alive
+        let targeting_player = true
+        if m.target_idx >= 0 && m.target_idx.to_u64() < game.mobjs.len() {
+            let tm = game.mobjs[m.target_idx.to_u64()]
+            if tm.active && tm.hp > 0 && tm.category == CAT_MONSTER {
+                tgt_x = tm.x
+                tgt_y = tm.y
+                tgt_z = tm.z
+                tgt_r = tm.radius
+                tgt_alive = true
+                targeting_player = false
+            } else {
+                m.target_idx = -1
+            }
+        } else {
+            m.target_idx = -1
+        }
+
+        if !tgt_alive {
             m.state = AI_IDLE
             game.mobjs[i] = m
             continue
         }
 
-        if m.attack_cd > 0 {
-            m.attack_cd -= 1
-        }
-
-        let dx = player.x - m.x
-        let dy = player.y - m.y
+        let dx = tgt_x - m.x
+        let dy = tgt_y - m.y
         let dist = det_sqrt(dx * dx + dy * dy)
-        let angle_to_player = det_atan2(dy, dx)
+        let angle_to_tgt = det_atan2(dy, dx)
 
         if m.state == AI_IDLE {
-            // Staggered LOS wake-up check every 8 ticks
+            // Staggered LOS wake-up check every 8 ticks; honors 180° cone unless heard_sound or close!
             if ((game.tick_count + i) % 8) == 0 && dist < 1200.0 {
-                if line_of_sight_with_heights(map, game.heights, m.x, m.y, player.x, player.y) {
+                let rel_ang = abs_f64(wrap_angle(angle_to_tgt - m.angle))
+                let in_sight_cone = rel_ang <= HALF_PI + 0.1 || m.heard_sound || dist < 64.0
+                if in_sight_cone && line_of_sight_with_heights(map, game.heights, m.x, m.y, tgt_x, tgt_y) {
+                    let mk = m.kind
+                    let mx = m.x
+                    let my = m.y
                     m.state = AI_CHASE
                     m.state_timer = 6
-                    m.angle = angle_to_player
-                    m.move_dir = angle_to_player
+                    m.angle = angle_to_tgt
+                    m.move_dir = angle_to_tgt
+                    game.mobjs[i] = m
                     game.sound_events = game.sound_events | SFX_MONSTER_SIGHT
+                    let sfx_id = monster_sight_sfx(mk, mut game.rng)
+                    emit_spatial_sfx(player, mut game, sfx_id, mx, my, 1 + i.to_u32())
+                    continue
                 }
             }
             game.mobjs[i] = m
@@ -609,13 +1217,12 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
         }
 
         if m.state == AI_ATTACK {
-            m.angle = angle_to_player
+            m.angle = angle_to_tgt
             if m.state_timer > 0 {
                 m.state_timer -= 1
                 if m.state_timer == 6 {
-                    // Execute the attack midway through windup
                     game.mobjs[i] = m
-                    execute_monster_attack(map, mut player, mut game, i, dist, angle_to_player)
+                    execute_monster_attack(map, mut player, mut game, i, dist, angle_to_tgt, tgt_x, tgt_y, tgt_z, tgt_r, targeting_player)
                     m = game.mobjs[i]
                 }
             } else {
@@ -628,7 +1235,7 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
         }
 
         // AI_CHASE
-        m.angle = angle_to_player
+        m.angle = angle_to_tgt
         if m.state_timer > 0 {
             m.state_timer -= 1
         } else {
@@ -636,22 +1243,35 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
             m.state_timer = 6
         }
 
-        // Check melee attack (requires LOS so monsters never attack through closed doors/walls)
-        let melee_range = m.radius + PLAYER_RADIUS + 24.0
-        if dist <= melee_range && m.attack_cd == 0 {
-            if line_of_sight_with_heights(map, game.heights, m.x, m.y, player.x, player.y) {
+        // Flying monsters smoothly adjust altitude toward target
+        if m.flying {
+            let desired_z = clamp_f64(tgt_z + 12.0, fl, max_f64(fl, ce - m.height))
+            if m.z < desired_z - 2.0 {
+                m.z = m.z + 2.0
+            } else if m.z > desired_z + 2.0 {
+                m.z = m.z - 2.0
+            }
+        }
+
+        // Check melee attack
+        let melee_range = m.radius + tgt_r + 24.0
+        if dist <= melee_range && m.attack_cd == 0 && m.kind != MT_LOST_SOUL {
+            if line_of_sight_with_heights(map, game.heights, m.x, m.y, tgt_x, tgt_y) {
                 m.state = AI_ATTACK
                 m.state_timer = 14
                 m.frame = 0
+                if m.kind == MT_DEMON || m.kind == MT_SPECTRE {
+                    emit_spatial_sfx(player, mut game, SFX_ID_SGTATK, m.x, m.y, 1 + i.to_u32())
+                }
                 game.mobjs[i] = m
                 continue
             }
         }
 
-        // Check ranged attack (for ranged monsters)
+        // Check ranged / charge attack
         let is_melee_only = m.kind == MT_DEMON || m.kind == MT_SPECTRE
         if !is_melee_only && m.attack_cd == 0 && dist < 900.0 && (game.rng.next_u8() < 24) {
-            if line_of_sight_with_heights(map, game.heights, m.x, m.y, player.x, player.y) {
+            if line_of_sight_with_heights(map, game.heights, m.x, m.y, tgt_x, tgt_y) {
                 m.state = AI_ATTACK
                 m.state_timer = 16
                 m.frame = 0
@@ -660,21 +1280,22 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
             }
         }
 
-        // Move toward player (with simple wall-avoidance jitter)
+        // Move toward target (with wall-avoidance jitter)
         let spd = monster_speed(m.kind)
         if m.move_count == 0 {
-            m.move_dir = angle_to_player
+            m.move_dir = angle_to_tgt
             m.move_count = 8
         } else {
             m.move_count -= 1
         }
+        let old_x = m.x
+        let old_y = m.y
         let step_x = det_cos(m.move_dir) * spd
         let step_y = det_sin(m.move_dir) * spd
         let nx = m.x + step_x
         let ny = m.y + step_y
-        let can_x = !collides_world(map, game.heights, nx, m.y, m.z, m.radius, m.height, true)
-        let can_y = !collides_world(map, game.heights, m.x, ny, m.z, m.radius, m.height, true)
-        // Don't walk inside the player's collision circle (prevents wedging the player!)
+        let can_x = !collides_world(map, game.heights, nx, m.y, m.z, m.radius, m.height, !m.flying)
+        let can_y = !collides_world(map, game.heights, m.x, ny, m.z, m.radius, m.height, !m.flying)
         let p_rr = (m.radius + PLAYER_RADIUS) * (m.radius + PLAYER_RADIUS)
         let moved = false
         if can_x && ((nx - player.x) * (nx - player.x) + (m.y - player.y) * (m.y - player.y)) >= p_rr {
@@ -686,86 +1307,297 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
             moved = true
         }
         if !moved {
-            // Pick a deterministic alternate angle around obstacle
             let jitter = if (game.rng.next_u8() & 1) == 0 { 0.9 } else { -0.9 }
-            m.move_dir = wrap_angle(angle_to_player + jitter)
+            m.move_dir = wrap_angle(angle_to_tgt + jitter)
             m.move_count = 14
         }
+        let new_x = m.x
+        let new_y = m.y
         game.mobjs[i] = m
+
+        // Check monster walk-over teleporters (39, 97, 125, 126)
+        if moved {
+            let _ = check_monster_walk_triggers(map, player, mut game, i, old_x, old_y, new_x, new_y)
+        }
     }
 }
 
-priv fn execute_monster_attack(map: MapData, mut player: Player, mut game: GameState, idx: u64, dist: f64, angle_to_player: f64) -> () {
-    let m = game.mobjs[idx]
-    let melee_range = m.radius + PLAYER_RADIUS + 28.0
+priv fn step_transient_fx(mut game: GameState, idx: u64) -> () {
+    let fx = game.mobjs[idx]
+    fx.z = fx.z + fx.vz
+    if fx.state_timer > 0 {
+        fx.state_timer -= 1
+    } else {
+        fx.frame += 1
+        let max_frames: u8 = if fx.kind == MT_TFOG { 10 } else if fx.kind == MT_PUFF { 4 } else { 3 }
+        if fx.frame >= max_frames {
+            fx.active = false
+        } else {
+            fx.state_timer = if fx.kind == MT_TFOG { 3 } else { 4 }
+        }
+    }
+    game.mobjs[idx] = fx
+}
 
-    // Demon / Spectre melee bite (re-check LOS so a closing door blocks mid-windup bites)
+priv fn execute_monster_attack(
+    map: MapData,
+    mut player: Player,
+    mut game: GameState,
+    idx: u64,
+    dist: f64,
+    angle_to_tgt: f64,
+    tgt_x: f64,
+    tgt_y: f64,
+    tgt_z: f64,
+    tgt_r: f64,
+    targeting_player: bool
+) -> () {
+    let m = game.mobjs[idx]
+    let melee_range = m.radius + tgt_r + 28.0
+    // Partial invisibility adds vanilla ±22° scatter when aiming at player
+    let invis_scatter = if targeting_player && player.invis_timer > 0 {
+        game.rng.next_signed().to_f64() * 0.00153
+    } else {
+        0.0
+    }
+    let aim_ang = wrap_angle(angle_to_tgt + invis_scatter)
+
+    // Lost Soul flying charge attack!
+    if m.kind == MT_LOST_SOUL {
+        let spd = 20.0
+        m.charging = true
+        m.vx = det_cos(aim_ang) * spd
+        m.vy = det_sin(aim_ang) * spd
+        let ticks = if dist > 1.0 { dist / spd } else { 1.0 }
+        m.vz = clamp_f64((tgt_z + 12.0 - m.z) / ticks, -8.0, 8.0)
+        m.state = AI_CHASE
+        m.frame = 0
+        let mx = m.x
+        let my = m.y
+        game.mobjs[idx] = m
+        emit_spatial_sfx(player, mut game, SFX_ID_SKLATK, mx, my, 1 + idx.to_u32())
+        return
+    }
+
+    // Demon / Spectre melee bite
     if m.kind == MT_DEMON || m.kind == MT_SPECTRE {
-        if dist <= melee_range && line_of_sight_with_heights(map, game.heights, m.x, m.y, player.x, player.y) {
+        if dist <= melee_range && line_of_sight_with_heights(map, game.heights, m.x, m.y, tgt_x, tgt_y) {
             let dmg = 4 * game.rng.next_range(1, 10)
-            damage_player(mut player, mut game, dmg)
+            if targeting_player {
+                damage_player_from(mut player, mut game, dmg, true, m.x, m.y)
+            } else if m.target_idx >= 0 {
+                damage_mobj_from(map, mut player, mut game, m.target_idx.to_u64(), dmg, idx.to_i32(), m.x, m.y)
+            }
         }
         return
     }
 
-    // Zombieman hitscan
+    // Zombieman hitscan (vanilla ±22.4° spread = 0.00153 * next_signed)
     if m.kind == MT_ZOMBIEMAN {
         game.sound_events = game.sound_events | SFX_PISTOL
-        let spread = game.rng.next_signed().to_f64() * 0.0007
+        emit_spatial_sfx(player, mut game, SFX_ID_PISTOL, m.x, m.y, 1 + idx.to_u32())
+        let spread = game.rng.next_signed().to_f64() * 0.00153
         let dmg = 3 * game.rng.next_range(1, 5)
-        monster_hitscan_player(map, mut player, mut game, m, angle_to_player + spread, dmg)
+        monster_hitscan_attack(map, mut player, mut game, idx, m, aim_ang + spread, dmg)
         return
     }
 
-    // Shotgun Guy 3-pellet hitscan
+    // Shotgun Guy 3-pellet hitscan (vanilla ±22.4° spread)
     if m.kind == MT_SHOTGUNGUY {
         game.sound_events = game.sound_events | SFX_SHOTGUN
+        emit_spatial_sfx(player, mut game, SFX_ID_SHOTGUN, m.x, m.y, 1 + idx.to_u32())
         for _ in 0..3 {
-            let spread = game.rng.next_signed().to_f64() * 0.0009
+            let spread = game.rng.next_signed().to_f64() * 0.00153
             let dmg = 3 * game.rng.next_range(1, 5)
-            monster_hitscan_player(map, mut player, mut game, m, angle_to_player + spread, dmg)
+            monster_hitscan_attack(map, mut player, mut game, idx, m, aim_ang + spread, dmg)
         }
         return
     }
 
-    // Imp / Cacodemon / Baron: scratch in melee, else fireball!
+    // Imp / Cacodemon / Baron: scratch/bite in melee, else species-specific projectile!
     if dist <= melee_range {
-        if line_of_sight_with_heights(map, game.heights, m.x, m.y, player.x, player.y) {
-            let dmg = 3 * game.rng.next_range(1, 8)
-            damage_player(mut player, mut game, dmg)
+        if line_of_sight_with_heights(map, game.heights, m.x, m.y, tgt_x, tgt_y) {
+            let dmg = if m.kind == MT_BARON {
+                10 * game.rng.next_range(1, 8)
+            } else if m.kind == MT_CACODEMON {
+                10 * game.rng.next_range(1, 6)
+            } else {
+                3 * game.rng.next_range(1, 8)
+            }
+            if targeting_player {
+                damage_player_from(mut player, mut game, dmg, true, m.x, m.y)
+            } else if m.target_idx >= 0 {
+                damage_mobj_from(map, mut player, mut game, m.target_idx.to_u64(), dmg, idx.to_i32(), m.x, m.y)
+            }
         }
         return
     }
-    spawn_fireball(map, mut game, idx, m, player, angle_to_player, dist)
+
+    let proj_kind = if m.kind == MT_CACODEMON {
+        MT_CACO_SHOT
+    } else if m.kind == MT_BARON {
+        MT_BARON_SHOT
+    } else {
+        MT_FIREBALL
+    }
+    let proj_speed = if m.kind == MT_BARON { 15.0 } else { 10.0 }
+    spawn_monster_projectile(map, player, mut game, idx, m, proj_kind, proj_speed, aim_ang, dist, tgt_z)
 }
 
-priv fn monster_hitscan_player(map: MapData, mut player: Player, mut game: GameState, m: Mobj, angle: f64, dmg: i32) -> () {
-    let px = player.x - m.x
-    let py = player.y - m.y
-    let dist = det_sqrt(px * px + py * py)
+priv fn monster_hitscan_attack(
+    map: MapData,
+    mut player: Player,
+    mut game: GameState,
+    shooter_idx: u64,
+    m: Mobj,
+    angle: f64,
+    dmg: i32
+) -> () {
     let oz = m.z + 32.0
-    let slope = if dist > 1.0 { clamp_f64((player.z + 28.0 - oz) / dist, -0.75, 0.75) } else { 0.0 }
-    let wall_dist = sloped_hitscan_wall_dist(map, game.heights, m.x, m.y, oz, angle, slope, 1500.0)
     let rdx = det_cos(angle)
     let rdy = det_sin(angle)
-    let proj = px * rdx + py * rdy
-    if proj <= 0.0 || proj >= wall_dist {
-        return
+
+    // Compute vertical slope toward active target
+    let slope = if m.target_idx >= 0 && m.target_idx.to_u64() < game.mobjs.len() {
+        let tm = game.mobjs[m.target_idx.to_u64()]
+        let d = det_sqrt((tm.x - m.x) * (tm.x - m.x) + (tm.y - m.y) * (tm.y - m.y))
+        if d > 1.0 { clamp_f64((tm.z + 28.0 - oz) / d, -0.75, 0.75) } else { 0.0 }
+    } else {
+        let d = det_sqrt((player.x - m.x) * (player.x - m.x) + (player.y - m.y) * (player.y - m.y))
+        if d > 1.0 { clamp_f64((player.z + 28.0 - oz) / d, -0.75, 0.75) } else { 0.0 }
     }
-    let perp_x = px - rdx * proj
-    let perp_y = py - rdy * proj
-    let hit_r = PLAYER_RADIUS + 4.0
-    if perp_x * perp_x + perp_y * perp_y <= hit_r * hit_r {
-        damage_player(mut player, mut game, dmg)
+    let wall_dist = sloped_hitscan_wall_dist(map, game.heights, m.x, m.y, oz, angle, slope, 1500.0)
+
+    let best_dist = wall_dist
+    let hit_player = false
+    let hit_mobj: i64 = -1
+
+    // Check player hit
+    if player.alive {
+        let px = player.x - m.x
+        let py = player.y - m.y
+        let proj = px * rdx + py * rdy
+        if proj > 0.0 && proj < best_dist {
+            let perp_x = px - rdx * proj
+            let perp_y = py - rdy * proj
+            let hit_r = PLAYER_RADIUS + 4.0
+            if perp_x * perp_x + perp_y * perp_y <= hit_r * hit_r {
+                best_dist = proj
+                hit_player = true
+            }
+        }
+    }
+
+    // Check other monsters/barrels (enables monster infighting!)
+    for j in 0..game.mobjs.len() {
+        if j == shooter_idx { continue }
+        let t = game.mobjs[j]
+        if !t.active || !t.shootable || t.hp <= 0 { continue }
+        let tx = t.x - m.x
+        let ty = t.y - m.y
+        let proj = tx * rdx + ty * rdy
+        if proj <= 0.0 || proj >= best_dist { continue }
+        let perp_x = tx - rdx * proj
+        let perp_y = ty - rdy * proj
+        let hit_r = t.radius + 4.0
+        if perp_x * perp_x + perp_y * perp_y <= hit_r * hit_r {
+            best_dist = proj
+            hit_player = false
+            hit_mobj = j.to_i64()
+        }
+    }
+
+    if hit_player {
+        damage_player_from(mut player, mut game, dmg, true, m.x, m.y)
+    } else if hit_mobj >= 0 {
+        damage_mobj_from(map, mut player, mut game, hit_mobj.to_u64(), dmg, shooter_idx.to_i32(), m.x, m.y)
     }
 }
 
-priv fn spawn_fireball(map: MapData, mut game: GameState, owner_idx: u64, m: Mobj, player: Player, angle: f64, dist: f64) -> () {
-    let speed = 10.0
+pub fn spawn_player_projectile(
+    map: MapData,
+    player: Player,
+    mut game: GameState,
+    kind: u16,
+    speed: f64,
+    radius: f64,
+    slope: f64
+) -> () {
+    let start_z = player.z + 32.0
+    let angle = player.angle
+    let spawn_x = player.x + det_cos(angle) * (PLAYER_RADIUS + radius + 2.0)
+    let spawn_y = player.y + det_sin(angle) * (PLAYER_RADIUS + radius + 2.0)
+    let blocked_on_spawn = projectile_blocked_by_world(
+        map,
+        game.heights,
+        player.x,
+        player.y,
+        start_z,
+        spawn_x,
+        spawn_y,
+        start_z,
+        radius,
+        8.0
+    )
+    let px = if blocked_on_spawn { player.x + det_cos(angle) * 6.0 } else { spawn_x }
+    let py = if blocked_on_spawn { player.y + det_sin(angle) * 6.0 } else { spawn_y }
+    let init_state = if blocked_on_spawn { AI_DEAD } else { AI_PROJECTILE }
+    let init_timer: u32 = if blocked_on_spawn { 4 } else { 200 }
+    game.mobjs.push(Mobj {
+        kind
+        category: CAT_PROJECTILE
+        x: px
+        y: py
+        z: start_z
+        vx: det_cos(angle) * speed
+        vy: det_sin(angle) * speed
+        vz: clamp_f64(slope * speed, -12.0, 12.0)
+        angle
+        radius
+        height: 8.0
+        hp: 1
+        max_hp: 1
+        state: init_state
+        state_timer: init_timer
+        attack_cd: 0
+        frame: 0
+        solid: false
+        shootable: false
+        active: true
+        dropped: false
+        owner_idx: -1
+        move_dir: 0.0
+        move_count: 0
+        owner_kind: 0
+    })
+    if blocked_on_spawn && kind == MT_ROCKET {
+        // Point-blank rocket wall hit explodes immediately on next tic
+        let last = game.mobjs.len() - 1
+        let r = game.mobjs[last]
+        r.state = AI_PROJECTILE
+        r.state_timer = 1
+        r.x = player.x + det_cos(angle) * 4.0
+        r.y = player.y + det_sin(angle) * 4.0
+        game.mobjs[last] = r
+    }
+}
+
+priv fn spawn_monster_projectile(
+    map: MapData,
+    player: Player,
+    mut game: GameState,
+    owner_idx: u64,
+    m: Mobj,
+    kind: u16,
+    speed: f64,
+    angle: f64,
+    dist: f64,
+    tgt_z: f64
+) -> () {
     let start_z = m.z + 32.0
-    let target_z = player.z + 30.0
+    let target_z = tgt_z + 30.0
     let ticks = if dist > 1.0 { dist / speed } else { 1.0 }
-    let vz = clamp_f64((target_z - start_z) / ticks, -6.0, 6.0)
+    let vz = clamp_f64((target_z - start_z) / ticks, -8.0, 8.0)
     let spawn_x = m.x + det_cos(angle) * (m.radius + 8.0)
     let spawn_y = m.y + det_sin(angle) * (m.radius + 8.0)
     let blocked_on_spawn = projectile_blocked_by_world(
@@ -783,9 +1615,9 @@ priv fn spawn_fireball(map: MapData, mut game: GameState, owner_idx: u64, m: Mob
     let px = if blocked_on_spawn { m.x + det_cos(angle) * 6.0 } else { spawn_x }
     let py = if blocked_on_spawn { m.y + det_sin(angle) * 6.0 } else { spawn_y }
     let init_state = if blocked_on_spawn { AI_DEAD } else { AI_PROJECTILE }
-    let init_timer: u32 = if blocked_on_spawn { 4 } else { 140 }
+    let init_timer: u32 = if blocked_on_spawn { 4 } else { 160 }
     game.mobjs.push(Mobj {
-        kind: MT_FIREBALL
+        kind
         category: CAT_PROJECTILE
         x: px
         y: py
@@ -809,14 +1641,12 @@ priv fn spawn_fireball(map: MapData, mut game: GameState, owner_idx: u64, m: Mob
         owner_idx: owner_idx.to_i32()
         move_dir: 0.0
         move_count: 0
+        owner_kind: m.kind
     })
     game.sound_events = game.sound_events | SFX_FIREBALL
+    emit_spatial_sfx(player, mut game, SFX_ID_FIRSHT, m.x, m.y, 1 + owner_idx.to_u32())
 }
 
-/// Exact 3D world collision for projectiles (`BAL1`): checks destination sector floor/ceiling
-/// AND every linedef crossed by `(x0,y0,z0) -> (x1,y1,z1)` or within `radius` of `(x1,y1)`
-/// against 1-sided walls, closed doors (`open_top <= open_bot`), steps (`z < open_bot`),
-/// and low ceilings (`z + height > open_top`).
 priv fn projectile_blocked_by_world(
     map: MapData,
     heights: SectorHeights,
@@ -857,7 +1687,6 @@ priv fn projectile_blocked_by_world(
             continue
         }
 
-        // Check segment crossing first
         let sx = lx2 - lx1
         let sy = ly2 - ly1
         let denom = rdx * sy - rdy * sx
@@ -903,16 +1732,49 @@ priv fn projectile_blocked_by_world(
     false
 }
 
+priv fn projectile_direct_damage(kind: u16, mut rng: DetRng) -> i32 {
+    if kind == MT_ROCKET { return 20 * rng.next_range(1, 8) }
+    if kind == MT_PLASMA { return 5 * rng.next_range(1, 8) }
+    if kind == MT_BFG { return 100 * rng.next_range(1, 8) }
+    if kind == MT_BARON_SHOT { return 8 * rng.next_range(1, 8) }
+    if kind == MT_CACO_SHOT { return 5 * rng.next_range(1, 8) }
+    3 * rng.next_range(1, 8)
+}
+
+priv fn explode_projectile(map: MapData, mut player: Player, mut game: GameState, idx: u64) -> () {
+    let p = game.mobjs[idx]
+    let p_kind = p.kind
+    let px = p.x
+    let py = p.y
+    let p_ang = p.angle
+    p.state = AI_DEAD
+    p.state_timer = 4
+    p.frame = 0
+    game.mobjs[idx] = p
+
+    if p_kind == MT_ROCKET {
+        game.sound_events = game.sound_events | SFX_BARREL_EXPLODE
+        emit_spatial_sfx(player, mut game, SFX_ID_RXPLOD, px, py, 1 + idx.to_u32())
+        apply_splash_damage(map, mut player, mut game, px, py, 128, 128.0, idx.to_i64())
+    } else if p_kind == MT_BFG {
+        game.sound_events = game.sound_events | SFX_BARREL_EXPLODE
+        emit_spatial_sfx(player, mut game, SFX_ID_RXPLOD, px, py, 1 + idx.to_u32())
+        fire_bfg_tracers(map, mut player, mut game, p_ang)
+    } else {
+        emit_spatial_sfx(player, mut game, SFX_ID_FIRXPL, px, py, 1 + idx.to_u32())
+    }
+}
+
 priv fn step_projectile(map: MapData, mut player: Player, mut game: GameState, idx: u64) -> () {
     let p = game.mobjs[idx]
     if p.state == AI_DEAD {
-        // Explosion animation (BAL1 C -> D -> E)
+        let max_exp_frames: u8 = if p.kind == MT_BFG { 6 } else if p.kind == MT_PLASMA { 5 } else { 3 }
         if p.state_timer > 0 {
             p.state_timer -= 1
         } else {
             p.frame += 1
             p.state_timer = 4
-            if p.frame >= 3 {
+            if p.frame >= max_exp_frames {
                 p.active = false
             }
         }
@@ -934,12 +1796,9 @@ priv fn step_projectile(map: MapData, mut player: Player, mut game: GameState, i
     let ny = p.y + p.vy
     let nz = p.z + p.vz
 
-    // Check 3D wall / closed door / step / low ceiling collision
     if projectile_blocked_by_world(map, game.heights, p.x, p.y, p.z, nx, ny, nz, p.radius, p.height) {
-        p.state = AI_DEAD
-        p.state_timer = 4
-        p.frame = 0
         game.mobjs[idx] = p
+        explode_projectile(map, mut player, mut game, idx)
         return
     }
 
@@ -947,21 +1806,21 @@ priv fn step_projectile(map: MapData, mut player: Player, mut game: GameState, i
     p.y = ny
     p.z = nz
 
-    // Check player hit
-    let pdx = player.x - p.x
-    let pdy = player.y - p.y
-    let prr = PLAYER_RADIUS + p.radius
-    if pdx * pdx + pdy * pdy <= prr * prr && p.z + p.height >= player.z && p.z <= player.z + PLAYER_HEIGHT {
-        let dmg = 3 * game.rng.next_range(1, 8)
-        damage_player(mut player, mut game, dmg)
-        p.state = AI_DEAD
-        p.state_timer = 4
-        p.frame = 0
-        game.mobjs[idx] = p
-        return
+    // Check player hit (only for monster-owned projectiles!)
+    if p.owner_idx >= 0 {
+        let pdx = player.x - p.x
+        let pdy = player.y - p.y
+        let prr = PLAYER_RADIUS + p.radius
+        if pdx * pdx + pdy * pdy <= prr * prr && p.z + p.height >= player.z && p.z <= player.z + PLAYER_HEIGHT {
+            let dmg = projectile_direct_damage(p.kind, mut game.rng)
+            damage_player_from(mut player, mut game, dmg, true, p.x - p.vx, p.y - p.vy)
+            game.mobjs[idx] = p
+            explode_projectile(map, mut player, mut game, idx)
+            return
+        }
     }
 
-    // Check monster/barrel hit (skipping shooter)
+    // Check monster/barrel hit (skipping shooter; same-species projectile immunity!)
     for j in 0..game.mobjs.len() {
         if j == idx || j.to_i32() == p.owner_idx {
             continue
@@ -974,12 +1833,19 @@ priv fn step_projectile(map: MapData, mut player: Player, mut game: GameState, i
         let dy = target.y - p.y
         let rr = target.radius + p.radius
         if dx * dx + dy * dy <= rr * rr && p.z + p.height >= target.z && p.z <= target.z + target.height {
-            let dmg = 3 * game.rng.next_range(1, 8)
-            p.state = AI_DEAD
-            p.state_timer = 4
-            p.frame = 0
+            let p_owner = p.owner_idx
+            let p_okind = p.owner_kind
+            let p_kind = p.kind
+            let src_x = p.x - p.vx
+            let src_y = p.y - p.vy
             game.mobjs[idx] = p
-            damage_mobj(map, mut player, mut game, j, dmg)
+            // Vanilla same-species projectile immunity (Imp doesn't hurt Imp, Baron doesn't hurt Baron, etc.)
+            let same_species = p_owner >= 0 && target.category == CAT_MONSTER && p_okind == target.kind
+            if !same_species {
+                let dmg = projectile_direct_damage(p_kind, mut game.rng)
+                damage_mobj_from(map, mut player, mut game, j, dmg, p_owner, src_x, src_y)
+            }
+            explode_projectile(map, mut player, mut game, idx)
             return
         }
     }
@@ -989,15 +1855,23 @@ priv fn step_projectile(map: MapData, mut player: Player, mut game: GameState, i
 
 priv fn monster_speed(kind: u16) -> f64 {
     if kind == MT_DEMON || kind == MT_SPECTRE { return 4.2 }
-    if kind == MT_IMP { return 2.5 }
+    if kind == MT_LOST_SOUL { return 3.2 }
+    if kind == MT_IMP || kind == MT_CACODEMON || kind == MT_BARON { return 2.5 }
     2.2
 }
 
 priv fn monster_attack_cooldown(kind: u16) -> u32 {
     if kind == MT_DEMON || kind == MT_SPECTRE { return 22 }
     if kind == MT_SHOTGUNGUY { return 40 }
-    if kind == MT_IMP { return 36 }
+    if kind == MT_BARON { return 30 }
+    if kind == MT_IMP || kind == MT_CACODEMON { return 36 }
     32
+}
+
+priv fn monster_max_death_frame(kind: u16) -> u8 {
+    if kind == MT_DEMON || kind == MT_SPECTRE || kind == MT_CACODEMON || kind == MT_LOST_SOUL { return 5 }
+    if kind == MT_BARON { return 6 }
+    4
 }
 
 // ---------------------------------------------------------------------------
@@ -1008,15 +1882,24 @@ pub fn mobj_is_fullbright(m: Mobj) -> bool {
     if m.category == CAT_PROJECTILE {
         return true
     }
+    if m.category == CAT_FX {
+        return m.kind == MT_TFOG || (m.kind == MT_PUFF && m.frame < 2)
+    }
     if m.category == CAT_BARREL && m.state == AI_DEAD {
         return true
     }
-    if m.category == CAT_MONSTER && m.state == AI_ATTACK && m.state_timer <= 8 {
-        return true
+    if m.category == CAT_MONSTER {
+        if m.kind == MT_LOST_SOUL {
+            return true
+        }
+        if m.state == AI_ATTACK && m.state_timer <= 8 {
+            return true
+        }
     }
     let k = m.kind
     k == 2028 || k == 85 || k == 86 || k == 34 || k == 35 ||
-    k == 44 || k == 45 || k == 46 || k == 55 || k == 56 || k == 57
+    k == 44 || k == 45 || k == 46 || k == 55 || k == 56 || k == 57 ||
+    k == MT_INVULN || k == MT_INVIS || k == MT_SOULSPHERE || k == MT_LIGHTAMP
 }
 
 /// Builds the list of `RenderSprite`s for all active entities in `game.mobjs`.
@@ -1035,13 +1918,12 @@ pub fn build_render_sprites(assets: AssetStore, game: GameState, cam_x: f64, cam
             sprite_name
             flip
             light_override
+            fuzzy: m.fuzzy
         })
     }
     out
 }
 
-/// Resolves `(sprite_lump_name, flip)` via `AssetStore.find_sprite_frame`, handling
-/// mirrored dual-rotation DOOM sprites (e.g. `POSSA2A8`, `SARGA2A8`) automatically.
 pub fn resolve_mobj_sprite(assets: AssetStore, m: Mobj, cam_x: f64, cam_y: f64) -> (str, bool) {
     let raw = mobj_sprite_name_for_view(m, cam_x, cam_y)
     if raw.len() >= 6 {
@@ -1058,11 +1940,63 @@ pub fn resolve_mobj_sprite(assets: AssetStore, m: Mobj, cam_x: f64, cam_y: f64) 
     (raw, false)
 }
 
-/// Returns `(sprite_lump_name, rotated)` for a Mobj viewed from `(cam_x, cam_y)`.
-/// Example: `"POSSA1"` (or `"POSSA5"` from behind), `"POSSL0"` (corpse), `"BAR1A0"`, `"BEXPC0"`, `"MEDIA0"`.
 pub fn mobj_sprite_name_for_view(m: Mobj, cam_x: f64, cam_y: f64) -> str {
-    // Projectile
+    // Transient FX
+    if m.category == CAT_FX {
+        let base_a: u8 = 'A'
+        if m.kind == MT_TFOG {
+            let f = if m.frame > 9 { 9 } else { m.frame }
+            return build_sprite_name("TFOG", base_a + f, '0')
+        }
+        if m.kind == MT_BLOOD {
+            let f = if m.frame > 2 { 2 } else { m.frame }
+            return build_sprite_name("BLUD", base_a + f, '0')
+        }
+        let f = if m.frame > 3 { 3 } else { m.frame }
+        return build_sprite_name("PUFF", base_a + f, '0')
+    }
+
+    // Projectiles
     if m.category == CAT_PROJECTILE {
+        let base_a: u8 = 'A'
+        if m.kind == MT_ROCKET {
+            if m.state == AI_DEAD {
+                let f = if m.frame > 2 { 2 } else { m.frame }
+                return build_sprite_name("MISL", 'B' + f, '0')
+            }
+            let rot = compute_doom_rotation(m.x, m.y, m.angle, cam_x, cam_y)
+            return build_sprite_name("MISL", 'A', rot)
+        }
+        if m.kind == MT_PLASMA {
+            if m.state == AI_DEAD {
+                let f = if m.frame > 4 { 4 } else { m.frame }
+                return build_sprite_name("PLSE", base_a + f, '0')
+            }
+            return if m.frame == 0 { "PLSSA0" } else { "PLSSB0" }
+        }
+        if m.kind == MT_BFG {
+            if m.state == AI_DEAD {
+                let f = if m.frame > 5 { 5 } else { m.frame }
+                return build_sprite_name("BFE1", base_a + f, '0')
+            }
+            return if m.frame == 0 { "BFS1A0" } else { "BFS1B0" }
+        }
+        if m.kind == MT_CACO_SHOT {
+            if m.state == AI_DEAD {
+                let f = if m.frame > 2 { 2 } else { m.frame }
+                return build_sprite_name("BAL2", 'C' + f, '0')
+            }
+            return if m.frame == 0 { "BAL2A0" } else { "BAL2B0" }
+        }
+        if m.kind == MT_BARON_SHOT {
+            if m.state == AI_DEAD {
+                let f = if m.frame > 2 { 2 } else { m.frame }
+                return build_sprite_name("BAL7", 'C' + f, '0')
+            }
+            let rot = compute_doom_rotation(m.x, m.y, m.angle, cam_x, cam_y)
+            return build_sprite_name("BAL7", if m.frame == 0 { 'A' } else { 'B' }, rot)
+        }
+        // Imp fireball (BAL1)
         if m.state == AI_DEAD {
             if m.frame == 0 { return "BAL1C0" }
             if m.frame == 1 { return "BAL1D0" }
@@ -1083,7 +2017,7 @@ pub fn mobj_sprite_name_for_view(m: Mobj, cam_x: f64, cam_y: f64) -> str {
         return if m.frame == 0 { "BAR1A0" } else { "BAR1B0" }
     }
 
-    // Pickups & Decorations (non-rotated '0')
+    // Pickups & Decorations
     if m.category == CAT_PICKUP || m.category == CAT_DECOR {
         return static_sprite_name(m.kind)
     }
@@ -1095,14 +2029,21 @@ pub fn mobj_sprite_name_for_view(m: Mobj, cam_x: f64, cam_y: f64) -> str {
         return build_sprite_name(prefix, fch, '0')
     }
     let base_a: u8 = 'A'
-    let fch: u8 = if m.state == AI_PAIN {
-        if m.kind == MT_IMP || m.kind == MT_DEMON || m.kind == MT_SPECTRE { 'H' } else { 'G' }
+    let fch: u8 = if m.kind == MT_LOST_SOUL {
+        if m.state == AI_PAIN { 'E' }
+        else if m.charging || m.state == AI_ATTACK { if (m.frame % 2) == 0 { 'C' } else { 'D' } }
+        else { if (m.frame % 2) == 0 { 'A' } else { 'B' } }
+    } else if m.kind == MT_CACODEMON {
+        if m.state == AI_PAIN { 'E' }
+        else if m.state == AI_ATTACK { if m.state_timer > 8 { 'B' } else { 'C' } }
+        else { 'A' }
+    } else if m.state == AI_PAIN {
+        if m.kind == MT_IMP || m.kind == MT_DEMON || m.kind == MT_SPECTRE || m.kind == MT_BARON { 'H' } else { 'G' }
     } else if m.state == AI_ATTACK {
         if m.state_timer > 8 { 'E' } else { 'F' }
     } else if m.state == AI_IDLE {
         'A'
     } else {
-        // Walk cycle A, B, C, D
         base_a + (m.frame % 4)
     }
     let rot = compute_doom_rotation(m.x, m.y, m.angle, cam_x, cam_y)
@@ -1116,31 +2057,38 @@ priv fn monster_prefix(kind: u16) -> str {
     if kind == MT_DEMON || kind == MT_SPECTRE { return "SARG" }
     if kind == MT_CACODEMON { return "HEAD" }
     if kind == MT_BARON { return "BOSS" }
+    if kind == MT_LOST_SOUL { return "SKUL" }
     "POSS"
 }
 
 priv fn monster_death_frame_char(kind: u16, frame: u8) -> u8 {
     let base_i: u8 = 'I'
     let base_h: u8 = 'H'
+    let base_g: u8 = 'G'
+    let base_f: u8 = 'F'
+    if kind == MT_LOST_SOUL {
+        return base_f + (if frame > 5 { 5 } else { frame })
+    }
+    if kind == MT_CACODEMON {
+        return base_g + (if frame > 5 { 5 } else { frame })
+    }
+    if kind == MT_BARON {
+        return base_i + (if frame > 6 { 6 } else { frame })
+    }
     if kind == MT_IMP {
-        // I, J, K, L, M
         return base_i + (if frame > 4 { 4 } else { frame })
     }
     if kind == MT_DEMON || kind == MT_SPECTRE {
-        // I, J, K, L, M, N
         return base_i + (if frame > 5 { 5 } else { frame })
     }
-    // Zombieman / ShotgunGuy: H, I, J, K, L
     base_h + (if frame > 4 { 4 } else { frame })
 }
 
 priv fn compute_doom_rotation(mx: f64, my: f64, m_angle: f64, cam_x: f64, cam_y: f64) -> u8 {
     let ang_to_cam = det_atan2(cam_y - my, cam_x - mx)
-    // Angle relative to monster's facing direction (0 = monster facing directly at camera -> rot '1')
     let rel = wrap_angle(ang_to_cam - m_angle)
     let norm = if rel < 0.0 { rel + TAU } else { rel }
     let sector = ((norm + PI / 8.0) / (PI / 4.0)).to_i64() % 8
-    // DOOM rotation indices: 1=front, 2=front-left, 3=left, 4=back-left, 5=back, 6=back-right, 7=right, 8=front-right
     let base_1: u8 = '1'
     base_1 + sector.to_u8()
 }
@@ -1154,7 +2102,6 @@ priv fn build_sprite_name(prefix: str, frame: u8, rot: u8) -> str {
 }
 
 priv fn static_sprite_name(kind: u16) -> str {
-    // Pickups
     if kind == MT_BLUE_KEY { return "BKEYA0" }
     if kind == MT_YELLOW_KEY { return "YKEYA0" }
     if kind == MT_RED_KEY { return "RKEYA0" }
@@ -1175,18 +2122,20 @@ priv fn static_sprite_name(kind: u16) -> str {
     if kind == MT_BACKPACK { return "BPAKA0" }
     if kind == MT_SHOTGUN { return "SHOTA0" }
     if kind == MT_CHAINGUN { return "MGUNA0" }
+    if kind == MT_INVULN { return "PINVA0" }
     if kind == MT_BERSERK { return "PSTRA0" }
+    if kind == MT_INVIS { return "PINSA0" }
     if kind == MT_RADSUIT { return "SUITA0" }
     if kind == MT_COMPMAP { return "PMAPA0" }
     if kind == MT_LIGHTAMP { return "PVISA0" }
-    if kind == 2003 { return "LAUNA0" }
-    if kind == 2004 { return "PLASA0" }
-    if kind == 2005 { return "CSAWA0" }
-    if kind == 2006 { return "BFUGA0" }
-    if kind == 2010 { return "ROCKA0" }
-    if kind == 2046 { return "BROKA0" }
-    if kind == 2047 { return "CELLA0" }
-    if kind == 17 { return "CELPA0" }
+    if kind == MT_ROCKET_LAUNCHER { return "LAUNA0" }
+    if kind == MT_PLASMA_RIFLE { return "PLASA0" }
+    if kind == MT_CHAINSAW { return "CSAWA0" }
+    if kind == MT_BFG9000 { return "BFUGA0" }
+    if kind == MT_ROCKET_AMMO { return "ROCKA0" }
+    if kind == MT_ROCKET_BOX { return "BROKA0" }
+    if kind == MT_CELL_AMMO { return "CELLA0" }
+    if kind == MT_CELL_PACK { return "CELPA0" }
 
     // Decorations
     if kind == 2028 { return "COLUA0" }

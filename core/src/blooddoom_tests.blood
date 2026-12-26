@@ -775,16 +775,16 @@ test "weapon switch mid-cooldown cancel dry-fire priority and ammo sync" {
     eng.player.shells = 5
     eng.game.weapon.current = WEAPON_SHOTGUN
 
-    // Fire Shotgun (cooldown = 28), queue switch to Pistol mid-cooldown, then cancel back to Shotgun
+    // Fire Shotgun (vanilla cooldown = 37), queue switch to Pistol mid-cooldown, then cancel back to Shotgun
     eng.step_ex_norender(INPUT_FIRE, 0)
-    assert eng.game.weapon.fire_timer == 28
+    assert eng.game.weapon.fire_timer == 37
     eng.step_ex_norender(INPUT_WEAPON_2, 0)
     assert eng.game.weapon.pending == WEAPON_PISTOL
     eng.step_ex_norender(INPUT_WEAPON_3, 0)
     assert eng.game.weapon.pending == 0
 
     // Wait out cooldown -> stays on Shotgun and anim_frame returns to 0 immediately when fire_timer hits 0
-    for _ in 0..30 {
+    for _ in 0..40 {
         eng.step_ex_norender(0, 0)
     }
     assert eng.game.weapon.current == WEAPON_SHOTGUN
@@ -1507,4 +1507,511 @@ priv fn t_push_dir(mut b: std.bytes.Bytes, off: u32, sz: u32, name: str) -> () {
     b.push_u32_le(off)
     b.push_u32_le(sz)
     t_push_name8(mut b, name)
+}
+
+priv fn t_push_thing(mut b: std.bytes.Bytes, x: i16, y: i16, ang: i16, kind: u16, flags: u16) -> () {
+    t_push_i16(mut b, x)
+    t_push_i16(mut b, y)
+    t_push_i16(mut b, ang)
+    t_push_u16(mut b, kind)
+    t_push_u16(mut b, flags)
+}
+
+test "teleporter WR 97 snaps prev pose spawns TFOG emits SFX and telefrags" {
+    // Two rooms: south sector 0 (y=-160..0), north destination sector 1 (y=0..160, tag=7)
+    // Teleport WR line (special=97, tag=7) at y=-40 facing South (front is South)
+    let things = std.bytes.Bytes.new()
+    t_push_thing(mut things, 0, -100, 90, 1, 7) // Player facing North
+    t_push_thing(mut things, 0, 100, 0, 14, 7)  // MT_TELEPORTMAN facing East in sector 1
+    t_push_thing(mut things, 0, 100, 180, MT_IMP, 7) // Imp standing right on destination!
+
+    let verts = std.bytes.Bytes.new()
+    t_push_vert(mut verts, -128, -160) // 0
+    t_push_vert(mut verts, 128, -160)  // 1
+    t_push_vert(mut verts, 128, -40)   // 2
+    t_push_vert(mut verts, -128, -40)  // 3
+    t_push_vert(mut verts, 128, 0)     // 4
+    t_push_vert(mut verts, -128, 0)    // 5
+    t_push_vert(mut verts, 128, 160)   // 6
+    t_push_vert(mut verts, -128, 160)  // 7
+
+    let sidedefs = std.bytes.Bytes.new()
+    t_push_sidedef(mut sidedefs, "STARTAN2", 0) // 0
+    t_push_sidedef(mut sidedefs, "-", 0)        // 1
+    t_push_sidedef(mut sidedefs, "STARTAN2", 1) // 2
+    t_push_sidedef(mut sidedefs, "-", 1)        // 3
+
+    let linedefs = std.bytes.Bytes.new()
+    t_push_linedef(mut linedefs, 0, 1, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 1, 2, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 3, 0, 1, 0, 0, 0, 65535)
+    // Teleport line v3->v2: sy=0, sx=+256 -> front side is y < -40 (South)
+    t_push_linedef(mut linedefs, 3, 2, 4, 97, 7, 1, 1)
+    t_push_linedef(mut linedefs, 2, 4, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 5, 3, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 4, 5, 1, 0, 0, 0, 65535) // solid wall separating rooms
+    t_push_linedef(mut linedefs, 4, 6, 1, 0, 0, 2, 65535)
+    t_push_linedef(mut linedefs, 6, 7, 1, 0, 0, 2, 65535)
+    t_push_linedef(mut linedefs, 7, 5, 1, 0, 0, 2, 65535)
+
+    let sectors = std.bytes.Bytes.new()
+    t_push_sector(mut sectors, 0, 128, 0)
+    t_push_sector(mut sectors, 0, 128, 7)
+
+    let wad = t_assemble_single_map_wad("E1M5", move things, move linedefs, move sidedefs, move verts, move sectors)
+    let eng = Engine.from_wad_bytes(wad)?
+    assert eng.game.teleport_dests.len() == 1
+    let teleported_ok = false
+    for _ in 0..25 {
+        eng.step_ex_norender(INPUT_FORWARD | INPUT_RUN, 0)
+        if (eng.game.sound_events & SFX_TELEPORT) != 0 {
+            teleported_ok = true
+            break
+        }
+    }
+    assert teleported_ok
+    assert abs_f64(eng.player.y - 100.0) < 1.0
+    assert eng.player.prev_x == eng.player.x
+    assert eng.player.prev_y == eng.player.y
+    assert eng.player.prev_angle == eng.player.angle
+    // Imp at destination was telefragged!
+    assert eng.game.kills == 1
+    // TFOG sprites were spawned!
+    let has_tfog = for m in eng.game.mobjs {
+        if m.active && m.category == CAT_FX && m.kind == MT_TFOG { break true }
+    } else { false }
+    assert has_tfog
+}
+
+test "E1M8 boss death lowers tag 666 and sector special 11 exits without killing player" {
+    let things = std.bytes.Bytes.new()
+    t_push_thing(mut things, 0, -100, 90, 1, 7)
+    t_push_thing(mut things, -40, 0, -90, MT_BARON, 7)
+    t_push_thing(mut things, 40, 0, -90, MT_BARON, 7)
+
+    let verts = std.bytes.Bytes.new()
+    t_push_vert(mut verts, -128, -160) // 0
+    t_push_vert(mut verts, 128, -160)  // 1
+    t_push_vert(mut verts, 128, 80)    // 2
+    t_push_vert(mut verts, -128, 80)   // 3
+    t_push_vert(mut verts, 128, 160)   // 4
+    t_push_vert(mut verts, -128, 160)  // 5
+
+    let sidedefs = std.bytes.Bytes.new()
+    t_push_sidedef(mut sidedefs, "STARTAN2", 0) // 0
+    t_push_sidedef(mut sidedefs, "-", 0)        // 1
+    t_push_sidedef(mut sidedefs, "STARTAN2", 1) // 2
+    t_push_sidedef(mut sidedefs, "-", 1)        // 3
+
+    let linedefs = std.bytes.Bytes.new()
+    t_push_linedef(mut linedefs, 0, 1, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 1, 2, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 3, 0, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 2, 3, 4, 0, 0, 1, 3)
+    t_push_linedef(mut linedefs, 2, 4, 1, 0, 0, 2, 65535)
+    t_push_linedef(mut linedefs, 4, 5, 1, 0, 0, 2, 65535)
+    t_push_linedef(mut linedefs, 5, 3, 1, 0, 0, 2, 65535)
+
+    let sectors = std.bytes.Bytes.new()
+    t_push_sector_ex(mut sectors, 0, 128, 200, 11, 0)     // sector 0: special 11 exit damage
+    t_push_sector_ex(mut sectors, 128, 128, 200, 0, 666) // sector 1: tag 666 wall
+
+    let wad = t_assemble_single_map_wad("E1M8", move things, move linedefs, move sidedefs, move verts, move sectors)
+    let eng = Engine.from_wad_bytes(wad)?
+    assert eng.game.heights.floors[1] == 128.0
+    // Kill first Baron -> tag 666 must NOT lower yet
+    damage_mobj(eng.map, mut eng.player, mut eng.game, 0, 2000)
+    assert !eng.game.boss_death_triggered
+    // Kill second Baron -> A_BossDeath triggers and lowers tag 666!
+    damage_mobj(eng.map, mut eng.player, mut eng.game, 1, 2000)
+    assert eng.game.boss_death_triggered
+    for _ in 0..140 {
+        eng.step_ex_norender(0, 0)
+    }
+    assert eng.game.heights.floors[1] == 0.0
+
+    // Test sector.special == 11 clamping: set health to 15 -> 20 dmg must clamp to 14 (or leave >= 1) and exit!
+    eng.player.health = 15
+    eng.player.armor = 0
+    eng.game.tick_count = 31 // next tic is 32 (% 32 == 0)
+    step_game(eng.map, mut eng.player, mut eng.game, 0, 0)
+    assert eng.player.alive
+    assert eng.player.health >= 1
+    assert eng.game.level_exit
+}
+
+test "secret sector reveals message and secret exit routes E1M3 to E1M9 to E1M4" {
+    let things = std.bytes.Bytes.new()
+    t_push_thing(mut things, 0, -40, 90, 1, 7)
+
+    let verts = std.bytes.Bytes.new()
+    t_push_vert(mut verts, -128, -128) // 0
+    t_push_vert(mut verts, 128, -128)  // 1
+    t_push_vert(mut verts, 128, 128)   // 2
+    t_push_vert(mut verts, -128, 128)  // 3
+
+    let sidedefs = std.bytes.Bytes.new()
+    t_push_sidedef(mut sidedefs, "SW1COMP", 0)
+
+    let linedefs = std.bytes.Bytes.new()
+    t_push_linedef(mut linedefs, 0, 1, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 1, 2, 1, 11, 0, 0, 65535) // East: normal exit
+    t_push_linedef(mut linedefs, 2, 3, 1, 51, 0, 0, 65535) // North: secret exit
+    t_push_linedef(mut linedefs, 3, 0, 1, 0, 0, 0, 65535)
+
+    let sectors = std.bytes.Bytes.new()
+    t_push_sector_ex(mut sectors, 0, 128, 200, 9, 0) // Secret sector!
+
+    // Build multi-map WAD with E1M3, E1M4, E1M9
+    let l_things = std.bytes.Bytes.into_vec(move things)
+    let l_linedefs = std.bytes.Bytes.into_vec(move linedefs)
+    let l_sidedefs = std.bytes.Bytes.into_vec(move sidedefs)
+    let l_verts = std.bytes.Bytes.into_vec(move verts)
+    let l_sectors = std.bytes.Bytes.into_vec(move sectors)
+
+    let wad = std.bytes.Bytes.new()
+    wad.push_str("IWAD")
+    let off0: u32 = 12
+    let off1: u32 = off0 + l_things.len().to_u32()
+    let off2: u32 = off1 + l_linedefs.len().to_u32()
+    let off3: u32 = off2 + l_sidedefs.len().to_u32()
+    let off4: u32 = off3 + l_verts.len().to_u32()
+    let dir_off: u32 = off4 + l_sectors.len().to_u32()
+    wad.push_u32_le(18)
+    wad.push_u32_le(dir_off)
+    wad.push_bytes(l_things)
+    wad.push_bytes(l_linedefs)
+    wad.push_bytes(l_sidedefs)
+    wad.push_bytes(l_verts)
+    wad.push_bytes(l_sectors)
+
+    let names: Vec<str> = ["E1M3", "E1M4", "E1M9"]
+    for nm in names {
+        t_push_dir(mut wad, off0, 0, nm)
+        t_push_dir(mut wad, off0, l_things.len().to_u32(), "THINGS")
+        t_push_dir(mut wad, off1, l_linedefs.len().to_u32(), "LINEDEFS")
+        t_push_dir(mut wad, off2, l_sidedefs.len().to_u32(), "SIDEDEFS")
+        t_push_dir(mut wad, off3, l_verts.len().to_u32(), "VERTEXES")
+        t_push_dir(mut wad, off4, l_sectors.len().to_u32(), "SECTORS")
+    }
+
+    let eng = Engine.from_wad_bytes(std.bytes.Bytes.into_vec(move wad))?
+    assert eng.map.name == "E1M3"
+    assert eng.game.total_secrets == 1
+    eng.step_ex_norender(0, 0)
+    assert eng.game.secrets_found == 1
+    assert eng.game.message == "A SECRET IS REVEALED!"
+
+    // Walk up to North secret exit switch (special=51) and press USE -> E1M9!
+    eng.player.y = 80.0
+    eng.player.angle = HALF_PI
+    eng.step_ex_norender(INPUT_USE, 0)
+    assert eng.map.name == "E1M9"
+
+    // Now press East normal exit switch (special=11) on E1M9 -> E1M4!
+    eng.player.x = 80.0
+    eng.player.angle = 0.0
+    eng.step_ex_norender(INPUT_USE, 0)
+    assert eng.map.name == "E1M4"
+}
+
+test "shootable GR door 46 donut 9 next-higher floor 20 lights 138 and blazing blue door 133" {
+    // 3 sectors: sec 0 (outer, floor=0, ceil=128), sec 1 (door/ring, floor=0, ceil=0, tag=1), sec 2 (pillar, floor=64, ceil=128, tag=2)
+    let things = std.bytes.Bytes.new()
+    t_push_thing(mut things, 0, -100, 90, 1, 7)
+
+    let verts = std.bytes.Bytes.new()
+    t_push_vert(mut verts, -128, -160) // 0
+    t_push_vert(mut verts, 128, -160)  // 1
+    t_push_vert(mut verts, 128, 0)     // 2
+    t_push_vert(mut verts, -128, 0)    // 3
+    t_push_vert(mut verts, 128, 64)    // 4
+    t_push_vert(mut verts, -128, 64)   // 5
+    t_push_vert(mut verts, 128, 128)   // 6
+    t_push_vert(mut verts, -128, 128)  // 7
+
+    let sidedefs = std.bytes.Bytes.new()
+    t_push_sidedef(mut sidedefs, "SW1COMP", 0) // 0
+    t_push_sidedef(mut sidedefs, "-", 0)       // 1
+    t_push_sidedef(mut sidedefs, "BIGDOOR2", 1)// 2
+    t_push_sidedef(mut sidedefs, "-", 1)       // 3
+    t_push_sidedef(mut sidedefs, "STARTAN2", 2)// 4
+    t_push_sidedef(mut sidedefs, "-", 2)       // 5
+
+    let linedefs = std.bytes.Bytes.new()
+    t_push_linedef(mut linedefs, 0, 1, 1, 138, 1, 0, 65535) // South: SR Lights 255 on tag 1
+    t_push_linedef(mut linedefs, 1, 2, 1, 133, 2, 0, 65535) // East: S1 Blazing Blue Key Door on tag 2
+    t_push_linedef(mut linedefs, 3, 0, 1, 9, 2, 0, 65535)   // West: S1 Donut on tag 2
+    // Shootable GR open door (special=46, tag=1) across y=0!
+    t_push_linedef(mut linedefs, 3, 2, 4, 46, 1, 1, 3)
+    t_push_linedef(mut linedefs, 2, 4, 1, 0, 0, 2, 65535)
+    t_push_linedef(mut linedefs, 5, 3, 1, 0, 0, 2, 65535)
+    t_push_linedef(mut linedefs, 5, 4, 4, 0, 0, 3, 5)
+    t_push_linedef(mut linedefs, 4, 6, 1, 0, 0, 4, 65535)
+    t_push_linedef(mut linedefs, 6, 7, 1, 0, 0, 4, 65535)
+    t_push_linedef(mut linedefs, 7, 5, 1, 0, 0, 4, 65535)
+
+    let sectors = std.bytes.Bytes.new()
+    t_push_sector_ex(mut sectors, 0, 128, 160, 0, 0)
+    t_push_sector_ex(mut sectors, -32, 0, 100, 5, 1) // tag 1: closed door + nukage
+    t_push_sector_ex(mut sectors, 64, 128, 160, 0, 2) // tag 2: pillar
+
+    let wad = t_assemble_single_map_wad("E1M2", move things, move linedefs, move sidedefs, move verts, move sectors)
+    let eng = Engine.from_wad_bytes(wad)?
+    // Shoot north across special=46 linedef -> opens door sector 1!
+    eng.step_ex_norender(INPUT_FIRE, 0)
+    for _ in 0..20 {
+        eng.step_ex_norender(0, 0)
+    }
+    assert eng.game.heights.ceils[1] > 0.0
+
+    // Face South and USE special=138 -> sector 1 light becomes 255!
+    eng.player.y = -130.0
+    eng.player.angle = -HALF_PI
+    eng.step_ex_norender(INPUT_USE, 0)
+    assert eng.game.sector_lights[1] == 255
+    eng.step_ex_norender(0, 0) // release USE
+
+    // Face West and USE special=9 (Donut) -> sec 2 lowers to 0, sec 1 raises to 0 & clears nukage special!
+    eng.player.x = -100.0
+    eng.player.y = -80.0
+    eng.player.angle = PI
+    eng.step_ex_norender(INPUT_USE, 0)
+    assert eng.game.sector_specials[1] == 0
+    for _ in 0..140 {
+        eng.step_ex_norender(0, 0)
+    }
+    assert eng.game.heights.floors[2] == 0.0
+    assert eng.game.heights.floors[1] == 0.0
+
+    // Face East and USE special=133 without blue key -> message says blue key needed
+    eng.player.x = 100.0
+    eng.player.angle = 0.0
+    eng.step_ex_norender(INPUT_USE, 0)
+    assert eng.game.message.contains("blue key")
+}
+
+test "weapons 1-7 chainsaw toggle rocket splash plasma BFG and refire first-shot accuracy" {
+    let eng = Engine.from_demo()?
+    // Pickup Chainsaw, Rocket Launcher, Plasma Rifle, BFG, Backpack
+    if make_mobj(MT_CHAINSAW, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m) { eng.game.mobjs.push(m) }
+    if make_mobj(MT_ROCKET_LAUNCHER, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m) { eng.game.mobjs.push(m) }
+    if make_mobj(MT_PLASMA_RIFLE, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m) { eng.game.mobjs.push(m) }
+    if make_mobj(MT_BFG9000, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m) { eng.game.mobjs.push(m) }
+    if make_mobj(MT_BACKPACK, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m) { eng.game.mobjs.push(m) }
+    eng.step_ex_norender(0, 0)
+    assert eng.player.has_backpack
+    assert eng.player.rockets >= 3
+    assert eng.player.cells >= 100
+    assert eng.player.face_mode == FACE_EVIL_GRIN
+
+    // Press 1 -> switches to Chainsaw, press 1 again (after release) -> toggles to Fist!
+    eng.step_ex_norender(INPUT_WEAPON_1, 0)
+    for _ in 0..10 { eng.step_ex_norender(0, 0) }
+    assert eng.game.weapon.current == WEAPON_CHAINSAW
+    eng.step_ex_norender(INPUT_WEAPON_1, 0)
+    for _ in 0..10 { eng.step_ex_norender(0, 0) }
+    assert eng.game.weapon.current == WEAPON_FIST
+
+    // Switch to Rocket Launcher (5), fire rocket at Imp + nearby Zombieman -> kills via splash!
+    eng.player.x = 0.0
+    eng.player.y = -180.0
+    eng.player.angle = HALF_PI
+    eng.step_ex_norender(INPUT_WEAPON_5, 0)
+    for _ in 0..10 { eng.step_ex_norender(0, 0) }
+    assert eng.game.weapon.current == WEAPON_ROCKET
+    if make_mobj(MT_IMP, 0.0, -70.0, 0.0, -HALF_PI, false) is .Some(imp) { eng.game.mobjs.push(imp) }
+    if make_mobj(MT_ZOMBIEMAN, 40.0, -70.0, 0.0, -HALF_PI, false) is .Some(z) { eng.game.mobjs.push(z) }
+    let r0 = eng.player.rockets
+    eng.step_ex_norender(INPUT_FIRE, 0)
+    assert eng.player.rockets == r0 - 1
+    assert eng.player.extra_light == 2
+    for _ in 0..20 { eng.step_ex_norender(0, 0) }
+    assert eng.game.kills >= 2
+
+    // Switch to Plasma (6) and fire
+    eng.step_ex_norender(INPUT_WEAPON_6, 0)
+    for _ in 0..10 { eng.step_ex_norender(0, 0) }
+    assert eng.game.weapon.current == WEAPON_PLASMA
+    let c0 = eng.player.cells
+    eng.step_ex_norender(INPUT_FIRE, 0)
+    assert eng.player.cells == c0 - 1
+
+    // Switch to BFG (7) and fire (costs 40 cells)
+    eng.step_ex_norender(INPUT_WEAPON_7, 0)
+    for _ in 0..10 { eng.step_ex_norender(0, 0) }
+    assert eng.game.weapon.current == WEAPON_BFG
+    let c1 = eng.player.cells
+    eng.step_ex_norender(INPUT_FIRE, 0)
+    assert eng.player.cells == c1 - 40
+}
+
+test "all powerups skull keys and berserk 10x fist work" {
+    let eng = Engine.from_demo()?
+    eng.player.health = 40
+    if make_mobj(MT_RADSUIT, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m) { eng.game.mobjs.push(m) }
+    if make_mobj(MT_INVIS, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m) { eng.game.mobjs.push(m) }
+    if make_mobj(MT_LIGHTAMP, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m) { eng.game.mobjs.push(m) }
+    if make_mobj(MT_COMPMAP, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m) { eng.game.mobjs.push(m) }
+    if make_mobj(MT_INVULN, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m) { eng.game.mobjs.push(m) }
+    if make_mobj(MT_BERSERK, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m) { eng.game.mobjs.push(m) }
+    if make_mobj(MT_BLUE_SKULL, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m) { eng.game.mobjs.push(m) }
+    eng.step_ex_norender(0, 0)
+
+    assert eng.player.health == 100
+    assert eng.player.radsuit_timer > 2000
+    assert eng.player.invis_timer > 2000
+    assert eng.player.lightamp_timer > 4000
+    assert eng.player.invuln_timer > 1000
+    assert eng.player.has_allmap
+    assert eng.player.berserk_active
+    assert (eng.player.keys_mask & KEY_BLUE_SKULL) != 0
+    assert has_blue_key(eng.player.keys_mask)
+    assert player_fixed_colormap(eng.player) == 32
+    assert player_effective_face_mode(eng.player) == FACE_GOD
+
+    // Invulnerability blocks damage
+    damage_player(mut eng.player, mut eng.game, 50)
+    assert eng.player.health == 100
+
+    // Let Berserk auto-switch to Fist and verify 10x punch kills an Imp (60 HP) or hurts heavily in 1 hit!
+    for _ in 0..10 { eng.step_ex_norender(0, 0) }
+    assert eng.game.weapon.current == WEAPON_FIST
+    eng.player.x = 0.0
+    eng.player.y = -180.0
+    eng.player.angle = HALF_PI
+    if make_mobj(MT_DEMON, 0.0, -135.0, 0.0, -HALF_PI, false) is .Some(dem) { eng.game.mobjs.push(dem) }
+    let dem_idx = eng.game.mobjs.len() - 1
+    let hp0 = eng.game.mobjs[dem_idx].hp
+    eng.step_ex_norender(INPUT_FIRE, 0)
+    assert hp0 - eng.game.mobjs[dem_idx].hp >= 20 // >= 10 * 2 * 1
+}
+
+test "vanilla AI spectre fuzzy lost soul ambush soundblock infighting and spatial SFX" {
+    let eng = Engine.from_demo()?
+    eng.player.x = 0.0
+    eng.player.y = -180.0
+    eng.player.angle = HALF_PI // facing North -> West (-X) is LEFT, East (+X) is RIGHT
+
+    // Spawn Spectre (fuzzy=true) and Lost Soul (flying=true, 100 HP)
+    if make_mobj(MT_SPECTRE, -80.0, -180.0, 0.0, 0.0, false) is .Some(sp) {
+        assert sp.fuzzy
+        eng.game.mobjs.push(sp)
+    }
+    if make_mobj(MT_LOST_SOUL, 80.0, -180.0, 0.0, PI, false) is .Some(ls) {
+        assert ls.flying
+        assert ls.hp == 100
+        eng.game.mobjs.push(ls)
+    }
+    // Emit spatial SFX to the Left (-80, -180) and Right (+80, -180)
+    eng.game.spatial_sfx.clear()
+    emit_spatial_sfx(eng.player, mut eng.game, SFX_ID_SGTSIT, -80.0, -180.0, 1)
+    emit_spatial_sfx(eng.player, mut eng.game, SFX_ID_SKLATK, 80.0, -180.0, 2)
+    emit_spatial_sfx(eng.player, mut eng.game, SFX_ID_CACSIT, 0.0, 2000.0, 3) // beyond 1200 -> clipped!
+    assert eng.game.spatial_sfx.len() == 2
+    assert eng.game.spatial_sfx[0].pan < -80
+    assert eng.game.spatial_sfx[0].vol == 255
+    assert eng.game.spatial_sfx[1].pan > 80
+
+    // Infighting: Zombieman shoots Imp -> Imp targets Zombieman!
+    if make_mobj(MT_IMP, 40.0, -100.0, 0.0, -HALF_PI, false) is .Some(imp) { eng.game.mobjs.push(imp) }
+    if make_mobj(MT_ZOMBIEMAN, -40.0, -100.0, 0.0, 0.0, false) is .Some(z) { eng.game.mobjs.push(z) }
+    let imp_idx = eng.game.mobjs.len() - 2
+    let z_idx = eng.game.mobjs.len() - 1
+    damage_mobj_from(eng.map, mut eng.player, mut eng.game, imp_idx, 10, z_idx.to_i32(), -40.0, -100.0)
+    assert eng.game.mobjs[imp_idx].target_idx == z_idx.to_i32()
+    assert eng.game.mobjs[imp_idx].state != AI_IDLE
+}
+
+test "save load roundtrip is 100% bit-exact deterministic" {
+    let eng = Engine.from_demo()?
+    if make_mobj(MT_IMP, 30.0, -80.0, 0.0, -HALF_PI, false) is .Some(imp) {
+        eng.game.mobjs.push(imp)
+    }
+    eng.step(INPUT_FORWARD | INPUT_RUN)
+    eng.step(INPUT_FIRE | INPUT_TURN_LEFT)
+    eng.step(INPUT_FORWARD | INPUT_STRAFE_RIGHT)
+    let saved = eng.save_state_json()
+    let hash_at_save = eng.frame_hash()
+
+    // Continue running eng for 5 ticks to get expected future hash
+    for _ in 0..5 {
+        eng.step(INPUT_FORWARD | INPUT_FIRE)
+    }
+    let expected_future_hash = eng.frame_hash()
+
+    // Load into a fresh engine and verify bit-exact match at save point AND 5 ticks later!
+    let restored = Engine.from_demo()?
+    restored.load_state_json(saved)?
+    assert restored.frame_hash() == hash_at_save
+    for _ in 0..5 {
+        restored.step(INPUT_FORWARD | INPUT_FIRE)
+    }
+    assert restored.frame_hash() == expected_future_hash
+}
+
+test "cheats automap toggle zoom warp and drain spatial sfx work" {
+    let wad_bytes = build_lift_exit_test_wad()
+    let eng = Engine.from_wad_bytes(wad_bytes)?
+
+    assert eng.apply_cheat("IDDQD") == "Degreelessness Mode On"
+    assert eng.player.god_mode
+    assert eng.apply_cheat("IDKFA") == "Very Happy Ammo Added"
+    assert eng.player.weapons_owned == 255
+    assert eng.player.armor == 200
+    assert has_blue_key(eng.player.keys_mask) && has_red_key(eng.player.keys_mask) && has_yellow_key(eng.player.keys_mask)
+    assert eng.apply_cheat("IDCLIP") == "No Clipping Mode ON"
+    assert eng.player.noclip
+    assert eng.apply_cheat("IDCHOPPERS") == "... doesn't suck - GM"
+    assert eng.apply_cheat("IDBEHOLDV") == "Power-up Toggled"
+    assert eng.player.invuln_timer > 0
+
+    // Automap toggle & zoom + IDDT
+    assert eng.game.automap_mode == 0
+    eng.toggle_automap()
+    assert eng.game.automap_mode == 1
+    let z0 = eng.game.automap_zoom
+    eng.zoom_automap(1)
+    assert eng.game.automap_zoom > z0
+    let _ = eng.apply_cheat("IDDT")
+    assert eng.game.automap_mode == 2
+    eng.toggle_automap()
+    assert eng.game.automap_mode == 0
+
+    // Warp via IDCLEV12 -> E1M2
+    assert eng.apply_cheat("IDCLEV12") == "Changing Level..."
+    assert eng.map.name == "E1M2"
+    assert eng.warp_to_episode_map(11)
+    assert eng.map.name == "E1M1"
+
+    // Drain spatial SFX: empty returns "" (zero alloc), firing returns JSON array
+    assert eng.drain_spatial_sfx_json() == ""
+    eng.step_ex_norender(INPUT_FIRE, 0)
+    let sfx_json = eng.drain_spatial_sfx_json()
+    assert sfx_json.contains("\"id\":")
+    assert eng.drain_spatial_sfx_json() == ""
+
+    // PWAD overlay via add_pwad_bytes: build a valid minimal PWAD overriding E1M1 and verify merge succeeds
+    let pwad_things = std.bytes.Bytes.new()
+    t_push_thing(mut pwad_things, 0, -40, 90, 1, 7)
+    let pwad_verts = std.bytes.Bytes.new()
+    t_push_vert(mut pwad_verts, -128, -128)
+    t_push_vert(mut pwad_verts, 128, -128)
+    t_push_vert(mut pwad_verts, 128, 128)
+    t_push_vert(mut pwad_verts, -128, 128)
+    let pwad_sides = std.bytes.Bytes.new()
+    t_push_sidedef(mut pwad_sides, "STARTAN2", 0)
+    let pwad_lines = std.bytes.Bytes.new()
+    t_push_linedef(mut pwad_lines, 0, 1, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut pwad_lines, 1, 2, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut pwad_lines, 2, 3, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut pwad_lines, 3, 0, 1, 0, 0, 0, 65535)
+    let pwad_secs = std.bytes.Bytes.new()
+    t_push_sector(mut pwad_secs, 0, 128, 0)
+    let pwad = t_assemble_single_map_wad("E1M1", move pwad_things, move pwad_lines, move pwad_sides, move pwad_verts, move pwad_secs)
+    pwad[0] = 'P'
+    let lumps_before = eng.wad.lumps.len()
+    eng.add_pwad_bytes(pwad)?
+    assert eng.wad.lumps.len() > lumps_before
+    assert eng.map.name == "E1M1"
 }

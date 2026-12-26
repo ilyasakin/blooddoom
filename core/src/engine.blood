@@ -9,6 +9,7 @@ pub struct Engine {
     scratch: RenderScratch
     fb: Framebuffer
     ticks: u64
+    pending_sfx: Vec<SoundEvent>
 }
 
 @derive(std.Json)
@@ -36,6 +37,13 @@ pub struct EngineStatus {
     total_monsters: u32
     sound_events: u32
     alive: bool
+    rockets: i32
+    cells: i32
+    secrets_found: u32
+    total_secrets: u32
+    automap_mode: u8
+    message: str
+    spatial_sfx: Vec<SoundEvent>
 }
 
 pub fn Engine.from_wad_bytes(bytes: Vec<u8>) -> Engine fails { WadError } {
@@ -50,7 +58,7 @@ pub fn Engine.from_wad_bytes(bytes: Vec<u8>) -> Engine fails { WadError } {
     let scratch = RenderScratch.new()
     let fb = Framebuffer.new()
     render_engine_frame(map, assets, player, game, 0, mut scratch, mut fb)
-    Engine { wad, assets, map, player, game, scratch, fb, ticks: 0 }
+    Engine { wad, assets, map, player, game, scratch, fb, ticks: 0, pending_sfx: [] }
 }
 
 pub fn Engine.from_demo() -> Engine fails { WadError } {
@@ -68,7 +76,122 @@ pub fn Engine.load_map_by_name(mut eng: Engine, name: str) -> () fails { WadErro
     eng.game = game
     eng.player = player
     eng.ticks = 0
+    eng.pending_sfx.clear()
+    eng.scratch.clear_mapped_linedefs()
     render_engine_frame(eng.map, eng.assets, eng.player, eng.game, eng.ticks, mut eng.scratch, mut eng.fb)
+}
+
+/// Overlays a PWAD onto the active IWAD, rebuilding assets and reloading the active map.
+pub fn Engine.add_pwad_bytes(mut eng: Engine, bytes: Vec<u8>) -> () fails { WadError } {
+    let merged = eng.wad.merge_pwad(bytes)?
+    let new_assets = AssetStore.from_wad(merged)
+    let target_idx = match merged.find_map(eng.map.name) {
+        .Some(idx) => idx
+        .None => {
+            let .Some(first) = merged.find_first_map() else {
+                fail WadError { message: "no playable map found after PWAD merge" }
+            }
+            first
+        }
+    }
+    let map = merged.load_map(target_idx)?
+    let game = GameState.from_map(map)
+    let player = spawn_player(map, game.heights)
+    eng.wad = merged
+    eng.assets = new_assets
+    eng.map = map
+    eng.game = game
+    eng.player = player
+    eng.ticks = 0
+    eng.pending_sfx.clear()
+    eng.scratch.clear_mapped_linedefs()
+    render_engine_frame(eng.map, eng.assets, eng.player, eng.game, eng.ticks, mut eng.scratch, mut eng.fb)
+}
+
+pub fn Engine.save_state_json(eng: Engine) -> str {
+    let mapped = eng.scratch.get_mapped_linedefs()
+    encode_engine_save(eng, mapped)
+}
+
+pub fn Engine.load_state_json(mut eng: Engine, json: str) -> () fails { WadError } {
+    let mapped = decode_engine_save(mut eng, json)?
+    eng.scratch.clear_mapped_linedefs()
+    if !mapped.is_empty() {
+        eng.scratch.set_mapped_linedefs(mapped)
+    }
+    eng.render()
+}
+
+pub fn Engine.apply_cheat(mut eng: Engine, code: str) -> str {
+    let msg = apply_cheat_code(mut eng, code)
+    if !msg.is_empty() {
+        eng.render()
+    }
+    msg
+}
+
+pub fn Engine.toggle_automap(mut eng: Engine) -> () {
+    if eng.game.automap_mode == 0 {
+        eng.game.automap_mode = 1
+    } else {
+        eng.game.automap_mode = 0
+    }
+    eng.render()
+}
+
+pub fn Engine.zoom_automap(mut eng: Engine, delta: i32) -> () {
+    if delta == 0 {
+        eng.game.automap_zoom = 1.0
+    } else if delta > 0 {
+        eng.game.automap_zoom = clamp_f64(eng.game.automap_zoom * 1.25, 0.25, 8.0)
+    } else {
+        eng.game.automap_zoom = clamp_f64(eng.game.automap_zoom * 0.8, 0.25, 8.0)
+    }
+    if eng.game.automap_mode != 0 {
+        eng.render()
+    }
+}
+
+/// Warps to a map encoded as `ep*10 + map` (`11..49` -> `E1M1..E4M9`, `101..132` -> `MAP01..MAP32`).
+pub fn Engine.warp_to_episode_map(mut eng: Engine, ep_map: i32) -> bool {
+    let name = if ep_map >= 101 && ep_map <= 199 {
+        let num = (ep_map - 100).to_u64()
+        let b = std.bytes.Bytes.with_capacity(5)
+        b.push_str("MAP")
+        b.push_byte('0' + ((num / 10) % 10).to_u8())
+        b.push_byte('0' + (num % 10).to_u8())
+        b.to_str() ?? ""
+    } else if ep_map >= 11 && ep_map <= 49 {
+        let ep = (ep_map / 10).to_u8()
+        let mp = (ep_map % 10).to_u8()
+        let b = std.bytes.Bytes.with_capacity(4)
+        b.push_byte('E')
+        b.push_byte('0' + ep)
+        b.push_byte('M')
+        b.push_byte('0' + mp)
+        b.to_str() ?? ""
+    } else {
+        return false
+    }
+    if name.is_empty() {
+        return false
+    }
+    try {
+        eng.load_map_by_name(name)?
+        true
+    } catch {
+        WadError { .. } => false
+    }
+}
+
+/// Drains accumulated spatial SFX events since last drain as a JSON array (returns `""` with zero alloc when empty).
+pub fn Engine.drain_spatial_sfx_json(mut eng: Engine) -> str {
+    if eng.pending_sfx.is_empty() {
+        return ""
+    }
+    let out = std.json.encode(eng.pending_sfx)
+    eng.pending_sfx.clear()
+    out
 }
 
 pub fn Engine.step(mut eng: Engine, input_mask: u32) -> () {
@@ -78,10 +201,15 @@ pub fn Engine.step(mut eng: Engine, input_mask: u32) -> () {
 pub fn Engine.step_ex_norender(mut eng: Engine, input_mask: u32, turn_mrad: i32) -> () {
     step_game(eng.map, mut eng.player, mut eng.game, input_mask, turn_mrad)
     eng.ticks += 1
+    for ev in eng.game.spatial_sfx {
+        eng.pending_sfx.push(ev)
+    }
 
     if eng.game.level_exit {
+        let is_secret = eng.game.secret_exit
         eng.game.level_exit = false
-        advance_to_next_map(mut eng)
+        eng.game.secret_exit = false
+        advance_to_next_map(mut eng, is_secret)
     } else if eng.game.respawn_requested {
         eng.game.respawn_requested = false
         reload_current_map(mut eng)
@@ -132,7 +260,7 @@ pub fn Engine.step_ex(mut eng: Engine, input_mask: u32, turn_mrad: i32) -> () {
     eng.render()
 }
 
-priv fn advance_to_next_map(mut eng: Engine) -> () {
+priv fn advance_to_next_map(mut eng: Engine, secret_exit: bool) -> () {
     let prev_health = eng.player.health
     let prev_armor = eng.player.armor
     let prev_armor_type = eng.player.armor_type
@@ -143,10 +271,22 @@ priv fn advance_to_next_map(mut eng: Engine) -> () {
     let prev_backpack = eng.player.has_backpack
     let prev_weapons = eng.player.weapons_owned
     let prev_cur_weapon = eng.game.weapon.current
+    let prev_god = eng.player.god_mode
+    let prev_noclip = eng.player.noclip
     let saved_sfx = eng.game.sound_events
+    let saved_spatial = eng.game.spatial_sfx.clone()
     let saved_input = eng.game.prev_input
 
-    if eng.wad.find_next_map(eng.map.name) is .Some(next_idx) {
+    let next_opt: Option<u64> = if secret_exit {
+        match eng.wad.find_secret_next_map(eng.map.name) {
+            .Some(idx) => .Some(idx)
+            .None => eng.wad.find_next_map(eng.map.name)
+        }
+    } else {
+        eng.wad.find_next_map(eng.map.name)
+    }
+
+    if next_opt is .Some(next_idx) {
         let loaded: Option<MapData> = try {
             let m = eng.wad.load_map(next_idx)?
             .Some(m)
@@ -166,19 +306,24 @@ priv fn advance_to_next_map(mut eng: Engine) -> () {
             next_player.cells = prev_cells
             next_player.has_backpack = prev_backpack
             next_player.weapons_owned = prev_weapons
+            next_player.god_mode = prev_god
+            next_player.noclip = prev_noclip
             next_game.weapon.current = prev_cur_weapon
             next_player.ammo = weapon_ammo(next_player, prev_cur_weapon)
             next_game.sound_events = saved_sfx
+            next_game.spatial_sfx = saved_spatial
             next_game.prev_input = saved_input
             eng.map = next_map
             eng.game = next_game
             eng.player = next_player
+            eng.scratch.clear_mapped_linedefs()
             return
         }
     }
     // No next map in WAD: restart current map cleanly
     reload_current_map(mut eng)
     eng.game.sound_events = saved_sfx
+    eng.game.spatial_sfx = saved_spatial
 }
 
 priv fn reload_current_map(mut eng: Engine) -> () {
@@ -188,6 +333,7 @@ priv fn reload_current_map(mut eng: Engine) -> () {
     fresh_game.prev_input = saved_input
     eng.game = fresh_game
     eng.player = fresh_player
+    eng.scratch.clear_mapped_linedefs()
 }
 
 priv fn render_engine_frame(
@@ -238,11 +384,15 @@ priv fn render_engine_frame_at(
         bob_x
         bob_y
         flash_sprite: weapon_flash_name(game.weapon)
+        player_fuzzy: player.invis_timer > 0
     }
     let pain_u8: u8 = if player.pain_timer > 255 { 255 } else { player.pain_timer.to_u8() }
     let pickup_u8: u8 = if player.pickup_timer > 255 { 255 } else { player.pickup_timer.to_u8() }
-    let max_rockets: i32 = if player.has_backpack { 100 } else { 50 }
-    let max_cells: i32 = if player.has_backpack { 600 } else { 300 }
+    let dc_u8: u8 = if player.damage_count > 255 { 255 } else { player.damage_count.to_u8() }
+    let bc_u8: u8 = if player.bonus_count > 255 { 255 } else { player.bonus_count.to_u8() }
+    let rad_u16: u16 = if player.radsuit_timer > 65535 { 65535 } else { player.radsuit_timer.to_u16() }
+    let bf_scaled = player.berserk_flash / 8
+    let bf_u8: u8 = if bf_scaled > 12 { 12 } else { bf_scaled.to_u8() }
     let hud = RenderHud {
         health: player.health
         armor: player.armor
@@ -260,12 +410,23 @@ priv fn render_engine_frame_at(
         cells: player.cells
         max_bullets: player_max_bullets(player)
         max_shells: player_max_shells(player)
-        max_rockets
-        max_cells
+        max_rockets: player_max_rockets(player)
+        max_cells: player_max_cells(player)
         owned_weapons: player.weapons_owned
         tick: ticks
         alive: player.alive
         show_crosshair: false
+        extra_light: player.extra_light
+        radsuit_timer: rad_u16
+        berserk_flash: bf_u8
+        fixed_colormap: player_fixed_colormap(player)
+        damage_count: dc_u8
+        bonus_count: bc_u8
+        face_mode: player_effective_face_mode(player)
+        message: game.message.clone()
+        automap_mode: game.automap_mode
+        automap_zoom: game.automap_zoom
+        has_allmap: player.has_allmap
     }
     render_frame_ex(
         map,
@@ -314,6 +475,13 @@ priv fn build_status(eng: Engine, hash: u64) -> EngineStatus {
         total_monsters: eng.game.total_monsters
         sound_events: eng.game.sound_events
         alive: eng.player.alive
+        rockets: eng.player.rockets
+        cells: eng.player.cells
+        secrets_found: eng.game.secrets_found
+        total_secrets: eng.game.total_secrets
+        automap_mode: eng.game.automap_mode
+        message: eng.game.message.clone()
+        spatial_sfx: eng.game.spatial_sfx.clone()
     }
 }
 

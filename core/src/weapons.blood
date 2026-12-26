@@ -4,6 +4,13 @@ pub const WEAPON_FIST: u8 = 1
 pub const WEAPON_PISTOL: u8 = 2
 pub const WEAPON_SHOTGUN: u8 = 3
 pub const WEAPON_CHAINGUN: u8 = 4
+pub const WEAPON_ROCKET: u8 = 5
+pub const WEAPON_PLASMA: u8 = 6
+pub const WEAPON_BFG: u8 = 7
+pub const WEAPON_CHAINSAW: u8 = 8
+
+// Vanilla DOOM ±5.6° hitscan spread factor: 255 * 0.000384 = 0.09792 rad (~5.61 deg)
+priv const VANILLA_SPREAD_SCALE: f64 = 0.000384
 
 @derive(Copy)
 pub struct WeaponState {
@@ -13,6 +20,8 @@ pub struct WeaponState {
     flash_timer: u32
     anim_frame: u8
     raise_offset: f64
+    refire: u8 = 0
+    saw_idle: u8 = 0
 }
 
 pub fn WeaponState.new() -> WeaponState {
@@ -23,53 +32,115 @@ pub fn WeaponState.new() -> WeaponState {
         flash_timer: 0
         anim_frame: 0
         raise_offset: 0.0
+        refire: 0
+        saw_idle: 0
     }
 }
 
+pub fn weapon_owned_bit(weapon: u8) -> u8 {
+    if weapon == WEAPON_CHAINSAW {
+        return 1
+    }
+    if weapon >= 1 && weapon <= 7 {
+        return 1 << weapon
+    }
+    0
+}
+
 pub fn weapon_ammo(player: Player, weapon: u8) -> i32 {
-    if weapon == WEAPON_FIST {
+    if weapon == WEAPON_FIST || weapon == WEAPON_CHAINSAW {
         return -1
     }
     if weapon == WEAPON_SHOTGUN {
         return player.shells
     }
+    if weapon == WEAPON_ROCKET {
+        return player.rockets
+    }
+    if weapon == WEAPON_PLASMA || weapon == WEAPON_BFG {
+        return player.cells
+    }
     player.bullets
 }
 
 pub fn has_weapon_ammo(player: Player, weapon: u8) -> bool {
-    if weapon == WEAPON_FIST {
+    if weapon == WEAPON_FIST || weapon == WEAPON_CHAINSAW {
         return true
+    }
+    if weapon == WEAPON_BFG {
+        return player.cells >= 40
     }
     weapon_ammo(player, weapon) > 0
 }
 
 pub fn pick_best_weapon(player: Player) -> u8 {
-    if (player.weapons_owned & (1 << 4)) != 0 && player.bullets > 0 {
+    if (player.weapons_owned & weapon_owned_bit(WEAPON_PLASMA)) != 0 && player.cells > 0 {
+        return WEAPON_PLASMA
+    }
+    if (player.weapons_owned & weapon_owned_bit(WEAPON_CHAINGUN)) != 0 && player.bullets > 0 {
         return WEAPON_CHAINGUN
     }
-    if (player.weapons_owned & (1 << 3)) != 0 && player.shells > 0 {
+    if (player.weapons_owned & weapon_owned_bit(WEAPON_SHOTGUN)) != 0 && player.shells > 0 {
         return WEAPON_SHOTGUN
     }
-    if (player.weapons_owned & (1 << 2)) != 0 && player.bullets > 0 {
+    if (player.weapons_owned & weapon_owned_bit(WEAPON_PISTOL)) != 0 && player.bullets > 0 {
         return WEAPON_PISTOL
+    }
+    if (player.weapons_owned & weapon_owned_bit(WEAPON_CHAINSAW)) != 0 {
+        return WEAPON_CHAINSAW
     }
     WEAPON_FIST
 }
 
 pub fn step_weapons(map: MapData, mut player: Player, mut game: GameState, input_mask: u32) -> () {
-    // Handle weapon select inputs (1..4)
+    // Animate chainsaw idle blade jitter every 4 tics
+    if game.weapon.current == WEAPON_CHAINSAW && (game.tick_count % 4) == 0 {
+        game.weapon.saw_idle = if game.weapon.saw_idle == 0 { 1 } else { 0 }
+    }
+
+    // Handle weapon select inputs (1..7; 1 toggles Chainsaw / Fist when Chainsaw owned)
     let requested: u8 = 0
-    if (input_mask & INPUT_WEAPON_1) != 0 { requested = WEAPON_FIST }
-    else if (input_mask & INPUT_WEAPON_2) != 0 { requested = WEAPON_PISTOL }
-    else if (input_mask & INPUT_WEAPON_3) != 0 { requested = WEAPON_SHOTGUN }
-    else if (input_mask & INPUT_WEAPON_4) != 0 { requested = WEAPON_CHAINGUN }
+    if (input_mask & INPUT_WEAPON_1) != 0 {
+        let has_saw = (player.weapons_owned & weapon_owned_bit(WEAPON_CHAINSAW)) != 0
+        if has_saw {
+            let fresh_1 = (game.prev_input & INPUT_WEAPON_1) == 0
+            if game.weapon.current == WEAPON_CHAINSAW {
+                if fresh_1 {
+                    requested = WEAPON_FIST
+                } else {
+                    requested = WEAPON_CHAINSAW
+                }
+            } else if game.weapon.current == WEAPON_FIST {
+                if fresh_1 {
+                    requested = WEAPON_CHAINSAW
+                } else {
+                    requested = WEAPON_FIST
+                }
+            } else {
+                requested = WEAPON_CHAINSAW
+            }
+        } else {
+            requested = WEAPON_FIST
+        }
+    } else if (input_mask & INPUT_WEAPON_2) != 0 {
+        requested = WEAPON_PISTOL
+    } else if (input_mask & INPUT_WEAPON_3) != 0 {
+        requested = WEAPON_SHOTGUN
+    } else if (input_mask & INPUT_WEAPON_4) != 0 {
+        requested = WEAPON_CHAINGUN
+    } else if (input_mask & INPUT_WEAPON_5) != 0 {
+        requested = WEAPON_ROCKET
+    } else if (input_mask & INPUT_WEAPON_6) != 0 {
+        requested = WEAPON_PLASMA
+    } else if (input_mask & INPUT_WEAPON_7) != 0 {
+        requested = WEAPON_BFG
+    }
 
     if requested != 0 {
         if requested == game.weapon.current {
-            // Re-selecting current weapon cancels any pending switch
             game.weapon.pending = 0
         } else {
-            let bit: u8 = 1 << requested
+            let bit = weapon_owned_bit(requested)
             if (player.weapons_owned & bit) != 0 && has_weapon_ammo(player, requested) {
                 game.weapon.pending = requested
             }
@@ -79,6 +150,9 @@ pub fn step_weapons(map: MapData, mut player: Player, mut game: GameState, input
     // Tick timers
     if game.weapon.flash_timer > 0 {
         game.weapon.flash_timer -= 1
+        if game.weapon.flash_timer == 0 {
+            player.extra_light = 0
+        }
     }
     if game.weapon.fire_timer > 0 {
         game.weapon.fire_timer -= 1
@@ -91,13 +165,22 @@ pub fn step_weapons(map: MapData, mut player: Player, mut game: GameState, input
         game.weapon.anim_frame = 0
     }
 
+    // Reset refire when trigger is released and weapon is idle
+    if (input_mask & INPUT_FIRE) == 0 && game.weapon.fire_timer == 0 {
+        game.weapon.refire = 0
+    }
+
     // Process pending weapon switch smoothly
     if game.weapon.pending != 0 && game.weapon.fire_timer == 0 {
         game.weapon.raise_offset = game.weapon.raise_offset + 12.0
         if game.weapon.raise_offset >= 48.0 {
             game.weapon.current = game.weapon.pending
             game.weapon.pending = 0
+            game.weapon.refire = 0
             player.ammo = weapon_ammo(player, game.weapon.current)
+            if game.weapon.current == WEAPON_CHAINSAW {
+                emit_player_sfx(mut game, SFX_ID_SAWUP)
+            }
         }
         return
     }
@@ -119,6 +202,9 @@ pub fn step_weapons(map: MapData, mut player: Player, mut game: GameState, input
             return
         }
         fire_current_weapon(map, mut player, mut game)
+        if game.weapon.refire < 255 {
+            game.weapon.refire += 1
+        }
     }
 }
 
@@ -126,11 +212,19 @@ priv fn update_weapon_anim_frame(mut ws: WeaponState) -> () {
     let w = ws.current
     let t = ws.fire_timer
     if w == WEAPON_FIST {
-        ws.anim_frame = if t > 10 { 1 } else if t > 5 { 2 } else { 3 }
+        ws.anim_frame = if t > 12 { 1 } else if t > 7 { 2 } else { 3 }
+    } else if w == WEAPON_CHAINSAW {
+        ws.anim_frame = if (t % 2) == 0 { 1 } else { 2 }
     } else if w == WEAPON_PISTOL {
-        ws.anim_frame = if t > 8 { 1 } else if t > 4 { 2 } else { 3 }
+        ws.anim_frame = if t > 9 { 1 } else if t > 4 { 2 } else { 3 }
     } else if w == WEAPON_SHOTGUN {
-        ws.anim_frame = if t > 22 { 1 } else if t > 14 { 2 } else if t > 6 { 3 } else { 2 }
+        ws.anim_frame = if t > 28 { 1 } else if t > 19 { 2 } else if t > 9 { 3 } else { 2 }
+    } else if w == WEAPON_ROCKET {
+        ws.anim_frame = if t > 10 { 1 } else { 0 }
+    } else if w == WEAPON_PLASMA {
+        ws.anim_frame = if t > 1 { 1 } else { 0 }
+    } else if w == WEAPON_BFG {
+        ws.anim_frame = if t > 20 { 1 } else if t > 8 { 2 } else { 0 }
     } else {
         ws.anim_frame = if (t % 2) == 0 { 1 } else { 2 }
     }
@@ -139,13 +233,34 @@ priv fn update_weapon_anim_frame(mut ws: WeaponState) -> () {
 priv fn fire_current_weapon(map: MapData, mut player: Player, mut game: GameState) -> () {
     let w = game.weapon.current
     if w == WEAPON_FIST {
-        game.weapon.fire_timer = 14
+        game.weapon.fire_timer = 17
         game.weapon.flash_timer = 0
         game.weapon.anim_frame = 1
         game.sound_events = game.sound_events | SFX_PUNCH
+        emit_player_sfx(mut game, SFX_ID_PUNCH)
         let slope = compute_bullet_slope(map, game, player, 64.0)
+        let base_dmg = 2 * game.rng.next_range(1, 10)
+        let dmg = if player.berserk_active { base_dmg * 10 } else { base_dmg }
+        let hit = fire_hitscan_ray(map, mut player, mut game, player.angle, slope, 64.0, dmg, false)
+        if hit {
+            propagate_sound_alert(map, player, mut game)
+        }
+        return
+    }
+    if w == WEAPON_CHAINSAW {
+        game.weapon.fire_timer = 4
+        game.weapon.flash_timer = 0
+        game.weapon.anim_frame = 1
+        game.sound_events = game.sound_events | SFX_PUNCH
+        let slope = compute_bullet_slope(map, game, player, 65.0)
         let dmg = 2 * game.rng.next_range(1, 10)
-        fire_hitscan_ray(map, mut player, mut game, player.angle, slope, 64.0, dmg)
+        let hit = fire_hitscan_ray(map, mut player, mut game, player.angle, slope, 65.0, dmg, false)
+        if hit {
+            emit_player_sfx(mut game, SFX_ID_SAWHIT)
+            propagate_sound_alert(map, player, mut game)
+        } else {
+            emit_player_sfx(mut game, SFX_ID_SAWUP)
+        }
         return
     }
     if w == WEAPON_PISTOL {
@@ -153,15 +268,22 @@ priv fn fire_current_weapon(map: MapData, mut player: Player, mut game: GameStat
             return
         }
         player.bullets -= 1
-        game.weapon.fire_timer = 12
-        game.weapon.flash_timer = 3
+        game.weapon.fire_timer = 14
+        game.weapon.flash_timer = 4
         game.weapon.anim_frame = 1
+        player.extra_light = 1
         game.sound_events = game.sound_events | SFX_PISTOL
+        emit_player_sfx(mut game, SFX_ID_PISTOL)
         let slope = compute_bullet_slope(map, game, player, 2048.0)
-        let spread = game.rng.next_signed().to_f64() * 0.00009
+        // Vanilla exact first-shot accuracy when refire == 0; ±5.6° spread on refire!
+        let spread = if game.weapon.refire == 0 {
+            0.0
+        } else {
+            game.rng.next_signed().to_f64() * VANILLA_SPREAD_SCALE
+        }
         let dmg = 5 * game.rng.next_range(1, 3)
-        fire_hitscan_ray(map, mut player, mut game, player.angle + spread, slope, 2048.0, dmg)
-        alert_monsters(map, player, mut game, 750.0)
+        let _ = fire_hitscan_ray(map, mut player, mut game, player.angle + spread, slope, 2048.0, dmg, true)
+        propagate_sound_alert(map, player, mut game)
         return
     }
     if w == WEAPON_SHOTGUN {
@@ -169,34 +291,132 @@ priv fn fire_current_weapon(map: MapData, mut player: Player, mut game: GameStat
             return
         }
         player.shells -= 1
-        game.weapon.fire_timer = 28
+        game.weapon.fire_timer = 37
+        game.weapon.flash_timer = 7
+        game.weapon.anim_frame = 1
+        player.extra_light = 2
+        game.sound_events = game.sound_events | SFX_SHOTGUN
+        emit_player_sfx(mut game, SFX_ID_SHOTGUN)
+        let slope = compute_bullet_slope(map, game, player, 2048.0)
+        for _ in 0..7 {
+            let spread = game.rng.next_signed().to_f64() * VANILLA_SPREAD_SCALE
+            let dmg = 5 * game.rng.next_range(1, 3)
+            let _ = fire_hitscan_ray(map, mut player, mut game, player.angle + spread, slope, 2048.0, dmg, true)
+        }
+        propagate_sound_alert(map, player, mut game)
+        return
+    }
+    if w == WEAPON_CHAINGUN {
+        if player.bullets <= 0 {
+            return
+        }
+        player.bullets -= 1
+        game.weapon.fire_timer = 4
         game.weapon.flash_timer = 4
         game.weapon.anim_frame = 1
-        game.sound_events = game.sound_events | SFX_SHOTGUN
+        player.extra_light = 1
+        game.sound_events = game.sound_events | SFX_PISTOL
+        emit_player_sfx(mut game, SFX_ID_PISTOL)
         let slope = compute_bullet_slope(map, game, player, 2048.0)
-        // 7 deterministic pellets across classic DOOM shotgun cone
-        for _ in 0..7 {
-            let spread = game.rng.next_signed().to_f64() * 0.00035
-            let dmg = 5 * game.rng.next_range(1, 3)
-            fire_hitscan_ray(map, mut player, mut game, player.angle + spread, slope, 2048.0, dmg)
+        let spread = if game.weapon.refire == 0 {
+            0.0
+        } else {
+            game.rng.next_signed().to_f64() * VANILLA_SPREAD_SCALE
         }
-        alert_monsters(map, player, mut game, 900.0)
+        let dmg = 5 * game.rng.next_range(1, 3)
+        let _ = fire_hitscan_ray(map, mut player, mut game, player.angle + spread, slope, 2048.0, dmg, true)
+        propagate_sound_alert(map, player, mut game)
         return
     }
-    // WEAPON_CHAINGUN
-    if player.bullets <= 0 {
+    if w == WEAPON_ROCKET {
+        if player.rockets <= 0 {
+            return
+        }
+        player.rockets -= 1
+        game.weapon.fire_timer = 20
+        game.weapon.flash_timer = 8
+        game.weapon.anim_frame = 1
+        player.extra_light = 2
+        game.sound_events = game.sound_events | SFX_FIREBALL
+        emit_player_sfx(mut game, SFX_ID_RLAUNC)
+        let slope = compute_bullet_slope(map, game, player, 2048.0)
+        spawn_player_projectile(map, player, mut game, MT_ROCKET, 20.0, 11.0, slope)
+        propagate_sound_alert(map, player, mut game)
         return
     }
-    player.bullets -= 1
-    game.weapon.fire_timer = 4
-    game.weapon.flash_timer = 2
+    if w == WEAPON_PLASMA {
+        if player.cells <= 0 {
+            return
+        }
+        player.cells -= 1
+        game.weapon.fire_timer = 3
+        game.weapon.flash_timer = 3
+        game.weapon.anim_frame = 1
+        player.extra_light = 1
+        game.sound_events = game.sound_events | SFX_FIREBALL
+        emit_player_sfx(mut game, SFX_ID_PLASMA)
+        let slope = compute_bullet_slope(map, game, player, 2048.0)
+        spawn_player_projectile(map, player, mut game, MT_PLASMA, 25.0, 13.0, slope)
+        propagate_sound_alert(map, player, mut game)
+        return
+    }
+    // WEAPON_BFG
+    if player.cells < 40 {
+        return
+    }
+    player.cells -= 40
+    game.weapon.fire_timer = 40
+    game.weapon.flash_timer = 10
     game.weapon.anim_frame = 1
-    game.sound_events = game.sound_events | SFX_PISTOL
+    player.extra_light = 2
+    game.sound_events = game.sound_events | SFX_BARREL_EXPLODE
+    emit_player_sfx(mut game, SFX_ID_BFG)
     let slope = compute_bullet_slope(map, game, player, 2048.0)
-    let spread = game.rng.next_signed().to_f64() * 0.00018
-    let dmg = 5 * game.rng.next_range(1, 3)
-    fire_hitscan_ray(map, mut player, mut game, player.angle + spread, slope, 2048.0, dmg)
-    alert_monsters(map, player, mut game, 800.0)
+    spawn_player_projectile(map, player, mut game, MT_BFG, 25.0, 13.0, slope)
+    propagate_sound_alert(map, player, mut game)
+}
+
+/// Vanilla BFG9000 `A_BFGSpray`: 40 tracer rays across a 90° cone around `fire_angle`
+/// from the player's current position, each dealing `sum(1..8 for 15)` damage.
+pub fn fire_bfg_tracers(map: MapData, mut player: Player, mut game: GameState, fire_angle: f64) -> () {
+    let start_ang = fire_angle - QUARTER_PI
+    let step = HALF_PI / 40.0
+    for k in 0..40 {
+        let ang = wrap_angle(start_ang + step * k.to_f64())
+        let slope = compute_bullet_slope(map, game, player, 1024.0)
+        let eye_z = player.z + 32.0
+        let wall_dist = sloped_hitscan_wall_dist(map, game.heights, player.x, player.y, eye_z, ang, slope, 1024.0)
+        let rdx = det_cos(ang)
+        let rdy = det_sin(ang)
+        let best_dist = wall_dist
+        let hit_idx: i64 = -1
+        for i in 0..game.mobjs.len() {
+            let m = game.mobjs[i]
+            if !m.active || !m.shootable || m.hp <= 0 {
+                continue
+            }
+            let mx = m.x - player.x
+            let my = m.y - player.y
+            let proj = mx * rdx + my * rdy
+            if proj <= 0.0 || proj >= best_dist {
+                continue
+            }
+            let perp_x = mx - rdx * proj
+            let perp_y = my - rdy * proj
+            let hit_r = m.radius + 4.0
+            if perp_x * perp_x + perp_y * perp_y <= hit_r * hit_r {
+                best_dist = proj
+                hit_idx = i.to_i64()
+            }
+        }
+        if hit_idx >= 0 {
+            let dmg: i32 = 0
+            for _ in 0..15 {
+                dmg += game.rng.next_range(1, 8)
+            }
+            damage_mobj_from(map, mut player, mut game, hit_idx.to_u64(), dmg, -1, player.x, player.y)
+        }
+    }
 }
 
 /// Casts a 3D sloped hitscan ray from `(ox, oy, oz)` along `angle` with vertical `slope` (dz/dist),
@@ -272,8 +492,6 @@ pub fn sloped_hitscan_wall_dist(
     best
 }
 
-/// Classic DOOM `P_AimLineAttack`: finds the vertical slope to the nearest unobstructed
-/// shootable mobj along `angle` (including monsters on higher/lower ledges).
 priv fn try_aim_ray(
     map: MapData,
     game: GameState,
@@ -306,7 +524,6 @@ priv fn try_aim_ray(
             continue
         }
 
-        // Test torso center first, then upper torso (ledge/window peek) and lower torso (overhang)
         let s_mid = (m.z + m.height * 0.5 - oz) / proj
         let clear_dist = if proj > m.radius + 2.0 { proj - m.radius } else { 0.5 }
         if abs_f64(s_mid) <= 0.75 {
@@ -338,7 +555,6 @@ priv fn try_aim_ray(
     (found, best_slope)
 }
 
-/// Classic DOOM `P_BulletSlope`: tries center, +5 deg, and -5 deg to lock vertical auto-aim.
 priv fn compute_bullet_slope(map: MapData, game: GameState, player: Player, max_dist: f64) -> f64 {
     let oz = player.z + 32.0
     let (ok0, s0) = try_aim_ray(map, game, player.x, player.y, oz, player.angle, max_dist)
@@ -363,8 +579,9 @@ priv fn fire_hitscan_ray(
     angle: f64,
     slope: f64,
     max_dist: f64,
-    dmg: i32
-) -> () {
+    dmg: i32,
+    is_gun: bool
+) -> bool {
     let eye_z = player.z + 32.0
     let wall_dist = sloped_hitscan_wall_dist(map, game.heights, player.x, player.y, eye_z, angle, slope, max_dist)
     let rdx = det_cos(angle)
@@ -378,7 +595,6 @@ priv fn fire_hitscan_ray(
         if !m.active || !m.shootable || m.hp <= 0 {
             continue
         }
-        // Ray vs cylinder in XY plane
         let mx = m.x - player.x
         let my = m.y - player.y
         let proj = mx * rdx + my * rdy
@@ -389,7 +605,6 @@ priv fn fire_hitscan_ray(
         let perp_y = my - rdy * proj
         let hit_r = m.radius + 4.0
         if perp_x * perp_x + perp_y * perp_y <= hit_r * hit_r {
-            // Check 3D sloped ray height against monster vertical span
             let ray_z = eye_z + slope * proj
             if ray_z >= m.z - 12.0 && ray_z <= m.z + m.height + 12.0 {
                 best_dist = proj
@@ -398,11 +613,38 @@ priv fn fire_hitscan_ray(
         }
     }
 
-    if hit_idx >= 0 {
-        damage_mobj(map, mut player, mut game, hit_idx.to_u64(), dmg)
+    // Trigger shootable linedefs (GR = 46, G1 = 24/47) along the ray up to impact point
+    if is_gun {
+        trigger_shoot_linedefs(map, player, mut game, player.x, player.y, angle, best_dist)
     }
+
+    if hit_idx >= 0 {
+        let h_idx = hit_idx.to_u64()
+        let hit_x = player.x + rdx * max_f64(0.0, best_dist - 4.0)
+        let hit_y = player.y + rdy * max_f64(0.0, best_dist - 4.0)
+        let hit_z = eye_z + slope * best_dist
+        let m_cat = game.mobjs[h_idx].category
+        if m_cat == CAT_MONSTER {
+            spawn_transient_fx(mut game, MT_BLOOD, hit_x, hit_y, hit_z)
+        } else {
+            spawn_transient_fx(mut game, MT_PUFF, hit_x, hit_y, hit_z)
+        }
+        damage_mobj_from(map, mut player, mut game, h_idx, dmg, -1, player.x, player.y)
+        return true
+    }
+
+    // Spawn bullet puff on wall hit
+    if is_gun && wall_dist < max_dist {
+        let pd = max_f64(0.0, wall_dist - 4.0)
+        let px = player.x + rdx * pd
+        let py = player.y + rdy * pd
+        let pz = eye_z + slope * pd
+        spawn_transient_fx(mut game, MT_PUFF, px, py, pz)
+    }
+    false
 }
 
+/// Vanilla DOOM `P_RadiusAttack` Chebyshev splash damage: `max_dmg - max(0, cheb - radius)`.
 pub fn apply_splash_damage(
     map: MapData,
     mut player: Player,
@@ -413,15 +655,14 @@ pub fn apply_splash_damage(
     radius: f64,
     skip_idx: i64
 ) -> () {
-    // Player splash damage
-    let pdx = player.x - cx
-    let pdy = player.y - cy
-    let pdist = det_sqrt(pdx * pdx + pdy * pdy)
+    // Player splash damage (Chebyshev distance minus player radius)
+    let pcheb = max_f64(abs_f64(player.x - cx), abs_f64(player.y - cy))
+    let pdist = max_f64(0.0, pcheb - PLAYER_RADIUS)
     if pdist < radius {
         if line_of_sight_with_heights(map, game.heights, cx, cy, player.x, player.y) {
-            let dmg = ((radius - pdist) / radius * max_dmg.to_f64()).to_i32()
+            let dmg = (max_dmg.to_f64() - pdist * (max_dmg.to_f64() / radius)).to_i32()
             if dmg > 0 {
-                damage_player(mut player, mut game, dmg)
+                damage_player_from(mut player, mut game, dmg, true, cx, cy)
             }
         }
     }
@@ -436,14 +677,13 @@ pub fn apply_splash_damage(
         if !m.active || !m.shootable || m.hp <= 0 {
             continue
         }
-        let dx = m.x - cx
-        let dy = m.y - cy
-        let dist = det_sqrt(dx * dx + dy * dy)
+        let cheb = max_f64(abs_f64(m.x - cx), abs_f64(m.y - cy))
+        let dist = max_f64(0.0, cheb - m.radius)
         if dist < radius {
             if line_of_sight_with_heights(map, game.heights, cx, cy, m.x, m.y) {
-                let dmg = ((radius - dist) / radius * max_dmg.to_f64()).to_i32()
+                let dmg = (max_dmg.to_f64() - dist * (max_dmg.to_f64() / radius)).to_i32()
                 if dmg > 0 {
-                    damage_mobj(map, mut player, mut game, i, dmg)
+                    damage_mobj_from(map, mut player, mut game, i, dmg, -1, cx, cy)
                 }
             }
         }
@@ -459,6 +699,11 @@ pub fn weapon_sprite_name(ws: WeaponState) -> str {
         if f == 3 { return "PUNGD0" }
         return "PUNGA0"
     }
+    if w == WEAPON_CHAINSAW {
+        if f == 1 { return "SAWGA0" }
+        if f == 2 { return "SAWGB0" }
+        return if ws.saw_idle == 0 { "SAWGC0" } else { "SAWGD0" }
+    }
     if w == WEAPON_PISTOL {
         if f == 1 { return "PISGB0" }
         if f == 2 { return "PISGC0" }
@@ -471,6 +716,19 @@ pub fn weapon_sprite_name(ws: WeaponState) -> str {
         if f == 3 { return "SHTGD0" }
         return "SHTGA0"
     }
+    if w == WEAPON_ROCKET {
+        if f == 1 { return "MISGB0" }
+        return "MISGA0"
+    }
+    if w == WEAPON_PLASMA {
+        if f == 1 { return "PLSGB0" }
+        return "PLSGA0"
+    }
+    if w == WEAPON_BFG {
+        if f == 1 { return "BFGGB0" }
+        if f == 2 { return "BFGGC0" }
+        return "BFGGA0"
+    }
     if f == 1 { return "CHGGB0" }
     if f == 2 { return "CHGGA0" }
     "CHGGA0"
@@ -482,6 +740,20 @@ pub fn weapon_flash_name(ws: WeaponState) -> str {
     }
     if ws.current == WEAPON_PISTOL { return "PISFA0" }
     if ws.current == WEAPON_SHOTGUN { return "SHTFA0" }
-    if ws.current == WEAPON_CHAINGUN { return "CHGFA0" }
+    if ws.current == WEAPON_CHAINGUN {
+        return if (ws.flash_timer % 2) == 0 { "CHGFA0" } else { "CHGFB0" }
+    }
+    if ws.current == WEAPON_ROCKET {
+        if ws.flash_timer > 6 { return "MISFA0" }
+        if ws.flash_timer > 4 { return "MISFB0" }
+        if ws.flash_timer > 2 { return "MISFC0" }
+        return "MISFD0"
+    }
+    if ws.current == WEAPON_PLASMA {
+        return if (ws.flash_timer % 2) == 0 { "PLSFA0" } else { "PLSFB0" }
+    }
+    if ws.current == WEAPON_BFG {
+        return if ws.flash_timer > 5 { "BFGFA0" } else { "BFGFB0" }
+    }
     ""
 }
