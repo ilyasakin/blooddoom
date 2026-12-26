@@ -15,7 +15,7 @@ pub fn point_on_node_side(node: BspNode, x: f64, y: f64) -> u8 {
 
 /// Walks `map.nodes` from root `nodes.len() - 1` down to the leaf subsector containing `(x, y)`.
 pub fn point_to_subsector(map: MapData, x: f64, y: f64) -> Option<u64> {
-    if map.nodes.is_empty() {
+    if map.nodes.is_empty() || map.nodes.len() > 32768 {
         if !map.ssectors.is_empty() {
             return .Some(0)
         }
@@ -248,8 +248,8 @@ pub fn bsp_bbox_potentially_visible(
         let sx1 = 160.0 + (c1x * 160.0) / c1z
         let sx2 = 160.0 + (c2x * 160.0) / c2z
         let sx3 = 160.0 + (c3x * 160.0) / c3z
-        let min_sx = min_f64(min_f64(sx0, sx1), min_f64(sx2, sx3))
-        let max_sx = max_f64(max_f64(sx0, sx1), max_f64(sx2, sx3))
+        let min_sx = clamp_f64(min_f64(min_f64(sx0, sx1), min_f64(sx2, sx3)), -1000.0, 1000.0)
+        let max_sx = clamp_f64(max_f64(max_f64(sx0, sx1), max_f64(sx2, sx3)), -1000.0, 1000.0)
         let col0 = clamp_i64(floor_i64(min_sx) - 1, 0, SCREEN_W.to_i64()).to_u64()
         let col1 = clamp_i64(ceil_i64(max_sx) + 1, 0, SCREEN_W.to_i64()).to_u64()
         for col in col0..col1 {
@@ -272,7 +272,7 @@ pub fn traverse_bsp_order(
     mut out_ssectors: Vec<u64>
 ) -> () {
     out_ssectors.clear()
-    if map.nodes.is_empty() {
+    if map.nodes.is_empty() || map.nodes.len() > 32768 {
         for i in 0..map.ssectors.len() {
             out_ssectors.push(i)
         }
@@ -282,8 +282,10 @@ pub fn traverse_bsp_order(
     let right_y = -cos_a
     let stack: Vec<u16> = Vec.with_capacity<u16>(128)
     stack.push((map.nodes.len() - 1).to_u16())
+    let budget: u64 = map.nodes.len() * 2 + map.ssectors.len() + 64
 
-    while !stack.is_empty() {
+    while !stack.is_empty() && budget > 0 {
+        budget = budget - 1
         let node_id = stack.pop() catch { NotFound { .. } => break }
         if (node_id & NF_SUBSECTOR) != 0 {
             let ss = (node_id & NF_SUBSECTOR_MASK).to_u64()

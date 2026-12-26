@@ -398,6 +398,11 @@ pub fn render_frame_ex(
     mut scratch: RenderScratch,
     mut fb: Framebuffer
 ) -> () {
+    // Guard against NaN camera inputs so wasm32 float->int conversions can never trap
+    if !(px == px) || !(py == py) || !(eye_z == eye_z) || !(angle == angle) {
+        return
+    }
+
     // 1. Refresh cached per-map texture/flat IDs, seg lengths, and HUD patch IDs only when map/assets change
     if !scratch.has_map_assets
         || scratch.cached_map_name != map.name
@@ -474,9 +479,11 @@ pub fn render_frame_ex(
     // 4. Front-to-back DOOM BSP traversal (with frustum + solid_col occlusion + open_cols early-out)
     let open_cols: u64 = SCREEN_W
     if !map.segs.is_empty() && !map.ssectors.is_empty() {
-        if !map.nodes.is_empty() {
+        if !map.nodes.is_empty() && map.nodes.len() <= 32768 {
             scratch.bsp_stack.push((map.nodes.len() - 1).to_u16())
-            while !scratch.bsp_stack.is_empty() && open_cols > 0 {
+            let bsp_budget: u64 = map.nodes.len() * 2 + map.ssectors.len() + 64
+            while !scratch.bsp_stack.is_empty() && open_cols > 0 && bsp_budget > 0 {
+                bsp_budget = bsp_budget - 1
                 let node_id = scratch.bsp_stack.pop() catch { NotFound { .. } => break }
                 if (node_id & NF_SUBSECTOR) != 0 {
                     let ss_idx = (node_id & NF_SUBSECTOR_MASK).to_u64()
@@ -1309,15 +1316,18 @@ priv fn render_wall_segment(
     let inv_z = inv_z1 + t_start * (inv_z2 - inv_z1)
     let u_over_z = u_over_z1 + t_start * (u_over_z2 - u_over_z1)
 
-    let inv_z_first = inv_z
+    let inv_z_first = if inv_z < 0.000001 { 0.000001 } else { inv_z }
     let u_oz_first = u_over_z
-    let inv_z_last = inv_z
+    let inv_z_last = inv_z_first
     let u_oz_last = u_over_z
 
     // Determine whether 2-sided wall is effectively closed (e.g. closed door!)
     let is_portal = has_back
     let portal_closed = is_portal && (b_ceil <= f_floor || b_floor >= f_ceil || b_ceil <= b_floor)
     let sky_hack = is_portal && flat_ids.is_sky_ceil && b_is_sky_ceil
+    // Classic DOOM sky-to-sky portal rule (R_StoreWallRange): align front ceiling projection to back ceiling
+    // so outdoor sky height transitions never draw upper walls or clip tall geometry/sprites behind them.
+    let eff_f_ceil = if sky_hack { b_ceil } else { f_ceil }
 
     // Precompute vertical texture anchors
     let mid_tex_h = texture_height_f64(assets, mid_tex_id)
@@ -1328,11 +1338,11 @@ priv fn render_wall_segment(
     let lo_v_anchor = if dont_peg_bot { f_ceil } else { b_floor }
 
     let open_cols = open_cols_in
-    let ceil_h_diff = f_ceil - ctx.eye_z
+    let ceil_h_diff = eff_f_ceil - ctx.eye_z
     let floor_h_diff = ctx.eye_z - f_floor
-    let has_upper_step = is_portal && b_ceil != f_ceil
-    let has_lower_step = is_portal && b_floor != f_floor
-    let has_upper_draw = is_portal && (b_ceil < f_ceil)
+    let has_upper_step = is_portal && !sky_hack && (b_ceil != f_ceil)
+    let has_lower_step = is_portal && (b_floor != f_floor)
+    let has_upper_draw = is_portal && !sky_hack && (b_ceil < f_ceil)
     let has_lower_draw = is_portal && (b_floor > f_floor)
     let has_masked_mid = is_portal && !portal_closed && mid_tex_id >= 0 && mid_tex_id.to_u64() < assets.textures.len()
     let needs_wall_math = !is_portal || has_upper_draw || has_lower_draw
@@ -1359,10 +1369,10 @@ priv fn render_wall_segment(
             let top_c = scratch.top_clip[col]
             let bot_c = scratch.bot_clip[col]
 
-            let y_fceil_f = HORIZON - (f_ceil - ctx.eye_z) * scale
+            let y_fceil_f = HORIZON - (eff_f_ceil - ctx.eye_z) * scale
             let y_ffloor_f = HORIZON - (f_floor - ctx.eye_z) * scale
-            let y_fceil = clamp_i64(ceil_i64(y_fceil_f - 0.5), top_c, bot_c)
             let y_ffloor = clamp_i64(ceil_i64(y_ffloor_f - 0.5), top_c, bot_c)
+            let y_fceil = clamp_i64(ceil_i64(y_fceil_f - 0.5), top_c, y_ffloor)
 
             // 1) Record front sector ceiling span [top_c .. y_fceil) (sky drawn directly, flats queued in visplane)
             if y_fceil > top_c {
@@ -1372,7 +1382,7 @@ priv fn render_wall_segment(
                     let cy1 = min_i64(y_fceil, half_view_i64)
                     if cy1 > top_c {
                         if ceil_vp_idx < 0 {
-                            let vi = acquire_visplane(mut scratch, f_ceil, ceil_flat_id, f_light, sec_parity, true, col, c1)
+                            let vi = acquire_visplane(mut scratch, eff_f_ceil, ceil_flat_id, f_light, sec_parity, true, col, c1)
                             ceil_vp_idx = vi.to_i64()
                             ceil_vp_off = scratch.visplanes[vi].pool_off
                         }
@@ -1382,6 +1392,11 @@ priv fn render_wall_segment(
                         if col < scratch.visplanes[vi_u].min_x { scratch.visplanes[vi_u].min_x = col }
                         if col > scratch.visplanes[vi_u].max_x { scratch.visplanes[vi_u].max_x = col }
                     }
+                    if y_fceil > cy1 {
+                        draw_flat_col_solid(assets, col, cy1.to_u64(), y_fceil.to_u64(), ceil_flat_id, f_light, sec_parity, true, scratch.shaded_rgb, mut fb)
+                    }
+                } else {
+                    draw_flat_col_solid(assets, col, top_c.to_u64(), y_fceil.to_u64(), ceil_flat_id, f_light, sec_parity, true, scratch.shaded_rgb, mut fb)
                 }
             }
 
@@ -1403,6 +1418,11 @@ priv fn render_wall_segment(
                         if col < scratch.visplanes[vi_u].min_x { scratch.visplanes[vi_u].min_x = col }
                         if col > scratch.visplanes[vi_u].max_x { scratch.visplanes[vi_u].max_x = col }
                     }
+                    if fy0 > y_ffloor {
+                        draw_flat_col_solid(assets, col, y_ffloor.to_u64(), fy0.to_u64(), floor_flat_id, f_light, sec_parity, false, scratch.shaded_rgb, mut fb)
+                    }
+                } else {
+                    draw_flat_col_solid(assets, col, y_ffloor.to_u64(), bot_c.to_u64(), floor_flat_id, f_light, sec_parity, false, scratch.shaded_rgb, mut fb)
                 }
             }
 
@@ -1445,10 +1465,9 @@ priv fn render_wall_segment(
                     if has_upper_draw {
                         let y_bceil_f = HORIZON - (b_ceil - ctx.eye_z) * scale
                         let y_bceil = clamp_i64(ceil_i64(y_bceil_f - 0.5), new_top, new_bot)
+                        let draw_upper = up_tex_id >= 0 || !ctx.has_textures || portal_closed
                         if y_bceil > new_top {
-                            if sky_hack {
-                                draw_sky_span(assets, ctx, col, new_top.to_u64(), y_bceil.to_u64(), scratch.col_angle_delta[col], scratch.active_rgb, mut fb)
-                            } else if up_tex_id >= 0 || !ctx.has_textures || portal_closed {
+                            if draw_upper {
                                 let world_z_start = ctx.eye_z + (HORIZON - (new_top.to_f64() + 0.5)) * v_step
                                 let v_start = up_v_anchor - world_z_start + y_off
                                 draw_wall_column(
@@ -1460,14 +1479,18 @@ priv fn render_wall_segment(
                                 draw_sky_span(assets, ctx, col, new_top.to_u64(), y_bceil.to_u64(), scratch.col_angle_delta[col], scratch.active_rgb, mut fb)
                             }
                         }
-                        new_top = max_i64(new_top, y_bceil)
+                        // Only advance top clip when an upper surface was actually drawn (prevents HOM on "-" upper tex)
+                        if draw_upper || flat_ids.is_sky_ceil {
+                            new_top = max_i64(new_top, y_bceil)
+                        }
                     }
 
                     // Lower wall (between back_floor and front_floor)
                     if has_lower_draw {
                         let y_bfloor_f = HORIZON - (b_floor - ctx.eye_z) * scale
                         let y_bfloor = clamp_i64(ceil_i64(y_bfloor_f - 0.5), new_top, new_bot)
-                        if new_bot > y_bfloor && (lo_tex_id >= 0 || !ctx.has_textures || portal_closed) {
+                        let draw_lower = lo_tex_id >= 0 || !ctx.has_textures || portal_closed
+                        if new_bot > y_bfloor && draw_lower {
                             let world_z_start = ctx.eye_z + (HORIZON - (y_bfloor.to_f64() + 0.5)) * v_step
                             let v_start = lo_v_anchor - world_z_start + y_off
                             draw_wall_column(
@@ -1476,7 +1499,10 @@ priv fn render_wall_segment(
                                 cm_row, f_light, perp_z, proc_lo_rgb, scratch.shaded_rgb, mut fb
                             )
                         }
-                        new_bot = min_i64(new_bot, y_bfloor)
+                        // Only advance bottom clip when a lower surface was actually drawn (prevents HOM on "-" lower tex)
+                        if draw_lower {
+                            new_bot = min_i64(new_bot, y_bfloor)
+                        }
                     }
                 }
 
@@ -1727,13 +1753,25 @@ priv fn draw_sky_span(
         let tex_w = tex.width.to_u64()
         let tex_h = tex.height.to_u64()
         if tex_w > 0 && tex_h > 0 && tex.pixels.len() >= tex_w * tex_h {
-            // Classic DOOM sky: 256 texels per 90 degrees (1024 texels per full 360 deg)
+            // Classic DOOM sky: 256 texels per 90 degrees (1024 texels per full 360 deg).
+            // Vertical alignment: 128px skies use authentic skytexturemid=100 around HORIZON=84 (ty = y + 16),
+            // clamped at tex_h-1 to avoid bottom cloud-wrap seams; >=168px tall skies align top-down.
             let sky_u = mod_pos_i64(floor_i64(-(sky_angle * (256.0 / HALF_PI))), tex_w.to_i64())
             let col_base = sky_u * tex_h
-            if (tex_h & (tex_h - 1)) == 0 {
-                let h_mask = tex_h - 1
+            let max_ty = tex_h - 1
+            if tex_h >= VIEW_H {
                 for y in y0..y1 {
-                    let ty = (y + 16) & h_mask
+                    let raw = tex.pixels[col_base + y].to_u64()
+                    let c = active_rgb[raw]
+                    fb.rgba[p] = (c & 255).to_u8()
+                    fb.rgba[p + 1] = ((c >> 8) & 255).to_u8()
+                    fb.rgba[p + 2] = ((c >> 16) & 255).to_u8()
+                    p = p + 1280
+                }
+            } else if tex_h >= 128 {
+                for y in y0..y1 {
+                    let ty_raw = y + 16
+                    let ty = if ty_raw > max_ty { max_ty } else { ty_raw }
                     let raw = tex.pixels[col_base + ty].to_u64()
                     let c = active_rgb[raw]
                     fb.rgba[p] = (c & 255).to_u8()
@@ -1743,7 +1781,7 @@ priv fn draw_sky_span(
                 }
             } else {
                 for y in y0..y1 {
-                    let ty = (y + 16) % tex_h
+                    let ty = (y * tex_h) / VIEW_H
                     let raw = tex.pixels[col_base + ty].to_u64()
                     let c = active_rgb[raw]
                     fb.rgba[p] = (c & 255).to_u8()
@@ -1790,15 +1828,14 @@ priv fn render_sprites_and_masked(
         let dx = spr.x - ctx.px
         let dy = spr.y - ctx.py
         let cam_z = dx * ctx.fwd_x + dy * ctx.fwd_y
-        if cam_z < 4.0 {
+        if !(cam_z >= 4.0) {
             continue
         }
         let cam_x = dx * ctx.right_x + dy * ctx.right_y
-        if abs_f64(cam_x) > cam_z * 1.6 + 128.0 {
+        if !(abs_f64(cam_x) <= cam_z * 1.6 + 128.0) {
             continue
         }
-        let resolved_id = resolve_sprite_index(assets, spr.sprite_name)
-        let .Some(s_idx) = resolved_id else {
+        let .Some((s_idx, auto_flip)) = resolve_sprite_index(assets, spr.sprite_name) else {
             continue
         }
         let light = if spr.light_override >= 0 {
@@ -1814,7 +1851,7 @@ priv fn render_sprites_and_masked(
             cam_x
             cam_z
             world_z: spr.z
-            flip: spr.flip
+            flip: spr.flip != auto_flip
             light_level: light
         })
     }
@@ -1831,7 +1868,8 @@ priv fn render_sprites_and_masked(
         scratch.vis_sprites[j] = key
     }
 
-    // 3. Collect indices of drawsegs that have masked middle textures (reverse order = back-to-front)
+    // 3. Collect indices of drawsegs that have masked middle textures (reverse BSP order = back-to-front)
+    // and stable-sort by descending mid_depth so the merge against vis_sprites is always depth-monotonic.
     scratch.masked_ds_idx.clear()
     let rev = scratch.drawsegs.len()
     while rev > 0 {
@@ -1840,11 +1878,21 @@ priv fn render_sprites_and_masked(
             scratch.masked_ds_idx.push(rev)
         }
     }
+    let m_len = scratch.masked_ds_idx.len()
+    for i in 1..m_len {
+        let key = scratch.masked_ds_idx[i]
+        let key_depth = scratch.drawsegs[key].mid_depth
+        let j = i
+        while j > 0 && scratch.drawsegs[scratch.masked_ds_idx[j - 1]].mid_depth < key_depth {
+            scratch.masked_ds_idx[j] = scratch.masked_ds_idx[j - 1]
+            j = j - 1
+        }
+        scratch.masked_ds_idx[j] = key
+    }
 
     // Merge-draw sprites and masked drawsegs in back-to-front order
     let si: u64 = 0
     let mi: u64 = 0
-    let m_len = scratch.masked_ds_idx.len()
     while si < n || mi < m_len {
         let draw_sprite_next = if si >= n {
             false
@@ -2079,12 +2127,55 @@ priv fn draw_masked_drawseg(
     }
 }
 
-priv fn resolve_sprite_index(assets: AssetStore, name: str) -> Option<u64> {
+priv fn draw_flat_col_solid(
+    assets: AssetStore,
+    col: u64,
+    y0: u64,
+    y1: u64,
+    flat_id: i32,
+    light_level: i64,
+    sector_parity: u8,
+    is_ceil: bool,
+    shaded_rgb: Vec<u32>,
+    mut fb: Framebuffer
+) -> () {
+    if y0 >= y1 || col >= SCREEN_W {
+        return
+    }
+    let r: u8 = 0
+    let g: u8 = 0
+    let b: u8 = 0
+    if flat_id >= 0 && flat_id.to_u64() < assets.flats.len() && !assets.flats[flat_id.to_u64()].pixels.is_empty() {
+        let cm_row = compute_colormap_row(light_level, 32.0)
+        let raw = assets.flats[flat_id.to_u64()].pixels[0].to_u64()
+        let c = shaded_rgb[(cm_row << 8) + raw]
+        r = (c & 255).to_u8()
+        g = ((c >> 8) & 255).to_u8()
+        b = ((c >> 16) & 255).to_u8()
+    } else {
+        let shade = clamp_f64(light_level.to_f64() / 255.0, 0.2, 1.0)
+        let base_r: f64 = if is_ceil { 64.0 } else if sector_parity == 0 { 88.0 } else { 112.0 }
+        let base_g: f64 = if is_ceil { 66.0 } else if sector_parity == 0 { 82.0 } else { 78.0 }
+        let base_b: f64 = if is_ceil { 74.0 } else if sector_parity == 0 { 76.0 } else { 66.0 }
+        r = clamp_u8_i64((base_r * shade).to_i64())
+        g = clamp_u8_i64((base_g * shade).to_i64())
+        b = clamp_u8_i64((base_b * shade).to_i64())
+    }
+    let p = (y0 * SCREEN_W + col) * 4
+    for _ in y0..y1 {
+        fb.rgba[p] = r
+        fb.rgba[p + 1] = g
+        fb.rgba[p + 2] = b
+        p = p + 1280
+    }
+}
+
+priv fn resolve_sprite_index(assets: AssetStore, name: str) -> Option<(u64, bool)> {
     if name.is_empty() {
         return .None
     }
     if assets.find_sprite(name) is .Some(idx) {
-        return .Some(idx)
+        return .Some((idx, false))
     }
     if name.len() >= 5 {
         let prefix = name[0..4]
@@ -2095,16 +2186,16 @@ priv fn resolve_sprite_index(assets: AssetStore, name: str) -> Option<u64> {
             0
         }
         if assets.find_sprite_frame(prefix, frame, rot) is .Some(sref) {
-            return .Some(sref.id)
+            return .Some((sref.id, sref.flip))
         }
         if rot != 0 {
             if assets.find_sprite_frame(prefix, frame, 0) is .Some(sref) {
-                return .Some(sref.id)
+                return .Some((sref.id, sref.flip))
             }
         }
         if rot != 1 {
             if assets.find_sprite_frame(prefix, frame, 1) is .Some(sref) {
-                return .Some(sref.id)
+                return .Some((sref.id, sref.flip))
             }
         }
     }
@@ -2126,7 +2217,7 @@ priv fn draw_weapon_overlay(
     let by = floor_i64(weapon.bob_y)
     let has_flash = !weapon.flash_sprite.is_empty()
     if !weapon.sprite_name.is_empty() {
-        if resolve_sprite_index(assets, weapon.sprite_name) is .Some(idx) {
+        if resolve_sprite_index(assets, weapon.sprite_name) is .Some((idx, _)) {
             let patch = assets.sprites[idx]
             let dx = bx - patch.left_offset.to_i64()
             let dy = 16 + by - patch.top_offset.to_i64()
@@ -2136,7 +2227,7 @@ priv fn draw_weapon_overlay(
         }
     }
     if has_flash {
-        if resolve_sprite_index(assets, weapon.flash_sprite) is .Some(fidx) {
+        if resolve_sprite_index(assets, weapon.flash_sprite) is .Some((fidx, _)) {
             let fpatch = assets.sprites[fidx]
             let dx = bx - fpatch.left_offset.to_i64()
             let dy = 16 + by - fpatch.top_offset.to_i64()
@@ -2243,9 +2334,11 @@ priv fn draw_status_bar(
         if hud.ammo >= 0 {
             draw_stbar_big_number(assets, hc, hud.ammo, 44, 171, hud_rgb, mut fb)
         }
-        draw_stbar_big_number(assets, hc, hud.health, 90, 171, hud_rgb, mut fb)
+        let disp_health = if hud.health < 0 { 0 } else { hud.health }
+        let disp_armor = if hud.armor < 0 { 0 } else { hud.armor }
+        draw_stbar_big_number(assets, hc, disp_health, 90, 171, hud_rgb, mut fb)
         blit_stbar_patch_id(assets, hc.sttprcnt, 90, 171, hud_rgb, mut fb)
-        draw_stbar_big_number(assets, hc, hud.armor, 221, 171, hud_rgb, mut fb)
+        draw_stbar_big_number(assets, hc, disp_armor, 221, 171, hud_rgb, mut fb)
         blit_stbar_patch_id(assets, hc.sttprcnt, 221, 171, hud_rgb, mut fb)
 
         // ARMS digits 2..7 (yellow STYSNUM if owned in bitmask, gray STGNUM if not)
@@ -2253,9 +2346,9 @@ priv fn draw_status_bar(
         draw_stbar_arms_digit(assets, hc, 2, (owned & (1 << 2)) != 0 || hud.weapon == 2, 111, 172, hud_rgb, mut fb)
         draw_stbar_arms_digit(assets, hc, 3, (owned & (1 << 3)) != 0 || hud.weapon == 3, 123, 172, hud_rgb, mut fb)
         draw_stbar_arms_digit(assets, hc, 4, (owned & (1 << 4)) != 0 || hud.weapon == 4, 135, 172, hud_rgb, mut fb)
-        draw_stbar_arms_digit(assets, hc, 5, (owned & (1 << 5)) != 0, 111, 182, hud_rgb, mut fb)
-        draw_stbar_arms_digit(assets, hc, 6, (owned & (1 << 6)) != 0, 123, 182, hud_rgb, mut fb)
-        draw_stbar_arms_digit(assets, hc, 7, (owned & (1 << 7)) != 0, 135, 182, hud_rgb, mut fb)
+        draw_stbar_arms_digit(assets, hc, 5, (owned & (1 << 5)) != 0 || hud.weapon == 5, 111, 182, hud_rgb, mut fb)
+        draw_stbar_arms_digit(assets, hc, 6, (owned & (1 << 6)) != 0 || hud.weapon == 6, 123, 182, hud_rgb, mut fb)
+        draw_stbar_arms_digit(assets, hc, 7, (owned & (1 << 7)) != 0 || hud.weapon == 7, 135, 182, hud_rgb, mut fb)
 
         // Dynamic Doomguy face at authentic DOOM (143, 168) with V_DrawPatch offset subtraction
         let face_id = pick_face_patch_id(hc, hud)
@@ -2312,10 +2405,10 @@ priv fn draw_status_bar(
     }
 
     draw_text_5x7(72, 172, "HEALTH", 180, 180, 180, mut fb)
-    draw_num_5x7(76, 183, hud.health, 232, 64, 52, mut fb)
+    draw_num_5x7(76, 183, if hud.health < 0 { 0 } else { hud.health }, 232, 64, 52, mut fb)
 
     draw_text_5x7(142, 172, "ARMOR", 180, 180, 180, mut fb)
-    draw_num_5x7(146, 183, hud.armor, 86, 200, 120, mut fb)
+    draw_num_5x7(146, 183, if hud.armor < 0 { 0 } else { hud.armor }, 86, 200, 120, mut fb)
 
     draw_text_5x7(212, 172, "KEYS", 180, 180, 180, mut fb)
     if (hud.keys_mask & 1) != 0 { draw_rect(214, 184, 9, 7, 50, 120, 240, mut fb) }
@@ -2353,20 +2446,28 @@ priv fn draw_stbar_big_number(
     hud_rgb: Vec<u32>,
     mut fb: Framebuffer
 ) -> () {
-    let neg = value < 0
-    let v = if neg { -value } else { value }
+    let clamped = clamp_i64(value.to_i64(), -999, 999)
+    let neg = clamped < 0
+    let v = if neg { -clamped } else { clamped }
+    // Authentic DOOM STlib_drawNum: fixed digit cell width from STTNUM0 so narrow digits (e.g. doom1 STTNUM1 w=11, lo=-1) never overlap
+    let fixed_w: i64 = if hc.sttnum[0] >= 0 && hc.sttnum[0].to_u64() < assets.patches.len() {
+        assets.patches[hc.sttnum[0].to_u64()].width.to_i64()
+    } else {
+        0
+    }
     let x = right_x
     if v == 0 {
         let pid = hc.sttnum[0]
         if pid >= 0 && pid.to_u64() < assets.patches.len() {
             let p = assets.patches[pid.to_u64()]
-            x = x - p.width.to_i64()
+            let step = if fixed_w > 0 { fixed_w } else { p.width.to_i64() }
+            x = x - step
             blit_stbar_patch_id(assets, pid, x, y, hud_rgb, mut fb)
         }
         return
     }
     let rem = v
-    for _ in 0..4 {
+    for _ in 0..3 {
         if rem <= 0 {
             break
         }
@@ -2375,13 +2476,15 @@ priv fn draw_stbar_big_number(
         let pid = hc.sttnum[d]
         if pid >= 0 && pid.to_u64() < assets.patches.len() {
             let p = assets.patches[pid.to_u64()]
-            x = x - p.width.to_i64()
+            let step = if fixed_w > 0 { fixed_w } else { p.width.to_i64() }
+            x = x - step
             blit_stbar_patch_id(assets, pid, x, y, hud_rgb, mut fb)
         }
     }
     if neg && hc.sttminus >= 0 && hc.sttminus.to_u64() < assets.patches.len() {
         let p = assets.patches[hc.sttminus.to_u64()]
-        x = x - p.width.to_i64()
+        let step = if fixed_w > 0 { fixed_w } else { p.width.to_i64() }
+        x = x - step
         blit_stbar_patch_id(assets, hc.sttminus, x, y, hud_rgb, mut fb)
     }
 }
@@ -2395,13 +2498,19 @@ priv fn draw_stbar_small_number(
     hud_rgb: Vec<u32>,
     mut fb: Framebuffer
 ) -> () {
-    let clamped = if value < 0 { 0 } else if value > 999 { 999 } else { value }
+    let clamped = clamp_i64(value.to_i64(), 0, 999)
+    let fixed_w: i64 = if hc.stysnum[0] >= 0 && hc.stysnum[0].to_u64() < assets.patches.len() {
+        assets.patches[hc.stysnum[0].to_u64()].width.to_i64()
+    } else {
+        0
+    }
     let x = right_x
     if clamped == 0 {
         let pid = hc.stysnum[0]
         if pid >= 0 && pid.to_u64() < assets.patches.len() {
             let p = assets.patches[pid.to_u64()]
-            x = x - p.width.to_i64()
+            let step = if fixed_w > 0 { fixed_w } else { p.width.to_i64() }
+            x = x - step
             blit_stbar_patch_id(assets, pid, x, y, hud_rgb, mut fb)
         }
         return
@@ -2416,7 +2525,8 @@ priv fn draw_stbar_small_number(
         let pid = hc.stysnum[d]
         if pid >= 0 && pid.to_u64() < assets.patches.len() {
             let p = assets.patches[pid.to_u64()]
-            x = x - p.width.to_i64()
+            let step = if fixed_w > 0 { fixed_w } else { p.width.to_i64() }
+            x = x - step
             blit_stbar_patch_id(assets, pid, x, y, hud_rgb, mut fb)
         }
     }

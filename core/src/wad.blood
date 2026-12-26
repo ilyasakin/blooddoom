@@ -140,7 +140,7 @@ pub fn parse_wad(bytes: Vec<u8>) -> WadFile fails { WadError } {
         let filepos = read_u32_le(bytes, base)
         let size = read_u32_le(bytes, base + 4)
         let name = read_lump_name(bytes, base + 8)
-        if filepos.to_u64() + size.to_u64() > bytes.len() {
+        if size > 0 && filepos.to_u64() + size.to_u64() > bytes.len() {
             fail WadError { message: "WAD lump '$name' extends past EOF" }
         }
         lumps.push(LumpEntry { filepos, size, name })
@@ -350,8 +350,8 @@ priv fn find_sublump(w: WadFile, map_idx: u64, target: str) -> u64 fails { WadEr
 }
 
 priv fn parse_vertices(w: WadFile, idx: u64) -> Vec<Vertex> {
-    let base = w.lumps[idx].filepos.to_u64()
-    let count = w.lumps[idx].size.to_u64() / 4
+    let (base, end) = w.lump_bytes_range(idx)
+    let count = (end - base) / 4
     let out: Vec<Vertex> = Vec.with_capacity<Vertex>(count)
     for i in 0..count {
         let p = base + i * 4
@@ -364,8 +364,8 @@ priv fn parse_vertices(w: WadFile, idx: u64) -> Vec<Vertex> {
 }
 
 priv fn parse_linedefs(w: WadFile, idx: u64) -> Vec<Linedef> {
-    let base = w.lumps[idx].filepos.to_u64()
-    let count = w.lumps[idx].size.to_u64() / 14
+    let (base, end) = w.lump_bytes_range(idx)
+    let count = (end - base) / 14
     let out: Vec<Linedef> = Vec.with_capacity<Linedef>(count)
     for i in 0..count {
         let p = base + i * 14
@@ -383,8 +383,8 @@ priv fn parse_linedefs(w: WadFile, idx: u64) -> Vec<Linedef> {
 }
 
 priv fn parse_sidedefs(w: WadFile, idx: u64) -> Vec<Sidedef> {
-    let base = w.lumps[idx].filepos.to_u64()
-    let count = w.lumps[idx].size.to_u64() / 30
+    let (base, end) = w.lump_bytes_range(idx)
+    let count = (end - base) / 30
     let out: Vec<Sidedef> = Vec.with_capacity<Sidedef>(count)
     for i in 0..count {
         let p = base + i * 30
@@ -401,8 +401,8 @@ priv fn parse_sidedefs(w: WadFile, idx: u64) -> Vec<Sidedef> {
 }
 
 priv fn parse_sectors(w: WadFile, idx: u64) -> Vec<Sector> {
-    let base = w.lumps[idx].filepos.to_u64()
-    let count = w.lumps[idx].size.to_u64() / 26
+    let (base, end) = w.lump_bytes_range(idx)
+    let count = (end - base) / 26
     let out: Vec<Sector> = Vec.with_capacity<Sector>(count)
     for i in 0..count {
         let p = base + i * 26
@@ -420,8 +420,8 @@ priv fn parse_sectors(w: WadFile, idx: u64) -> Vec<Sector> {
 }
 
 priv fn parse_things(w: WadFile, idx: u64) -> Vec<Thing> {
-    let base = w.lumps[idx].filepos.to_u64()
-    let count = w.lumps[idx].size.to_u64() / 10
+    let (base, end) = w.lump_bytes_range(idx)
+    let count = (end - base) / 10
     let out: Vec<Thing> = Vec.with_capacity<Thing>(count)
     for i in 0..count {
         let p = base + i * 10
@@ -437,8 +437,8 @@ priv fn parse_things(w: WadFile, idx: u64) -> Vec<Thing> {
 }
 
 priv fn parse_segs(w: WadFile, idx: u64) -> Vec<Seg> {
-    let base = w.lumps[idx].filepos.to_u64()
-    let count = w.lumps[idx].size.to_u64() / 12
+    let (base, end) = w.lump_bytes_range(idx)
+    let count = (end - base) / 12
     let out: Vec<Seg> = Vec.with_capacity<Seg>(count)
     for i in 0..count {
         let p = base + i * 12
@@ -455,8 +455,8 @@ priv fn parse_segs(w: WadFile, idx: u64) -> Vec<Seg> {
 }
 
 priv fn parse_ssectors(w: WadFile, idx: u64) -> Vec<Subsector> {
-    let base = w.lumps[idx].filepos.to_u64()
-    let count = w.lumps[idx].size.to_u64() / 4
+    let (base, end) = w.lump_bytes_range(idx)
+    let count = (end - base) / 4
     let out: Vec<Subsector> = Vec.with_capacity<Subsector>(count)
     for i in 0..count {
         let p = base + i * 4
@@ -469,8 +469,8 @@ priv fn parse_ssectors(w: WadFile, idx: u64) -> Vec<Subsector> {
 }
 
 priv fn parse_nodes(w: WadFile, idx: u64) -> Vec<BspNode> {
-    let base = w.lumps[idx].filepos.to_u64()
-    let count = w.lumps[idx].size.to_u64() / 28
+    let (base, end) = w.lump_bytes_range(idx)
+    let count = (end - base) / 28
     let out: Vec<BspNode> = Vec.with_capacity<BspNode>(count)
     for i in 0..count {
         let p = base + i * 28
@@ -495,8 +495,8 @@ priv fn parse_nodes(w: WadFile, idx: u64) -> Vec<BspNode> {
 }
 
 priv fn parse_palette(w: WadFile, idx: u64) -> Vec<Rgb> {
-    let base = w.lumps[idx].filepos.to_u64()
-    if w.lumps[idx].size < 768 {
+    let (base, end) = w.lump_bytes_range(idx)
+    if end - base < 768 {
         return default_palette()
     }
     let out: Vec<Rgb> = Vec.with_capacity<Rgb>(256)
@@ -517,6 +517,9 @@ pub fn default_palette() -> Vec<Rgb> {
 }
 
 pub fn read_u16_le(b: Vec<u8>, off: u64) -> u16 {
+    if b.len() < 2 || off > b.len() - 2 {
+        return 0
+    }
     b[off].to_u16() | (b[off + 1].to_u16() << 8)
 }
 
@@ -525,6 +528,9 @@ pub fn read_i16_le(b: Vec<u8>, off: u64) -> i16 {
 }
 
 pub fn read_u32_le(b: Vec<u8>, off: u64) -> u32 {
+    if b.len() < 4 || off > b.len() - 4 {
+        return 0
+    }
     b[off].to_u32() | (b[off + 1].to_u32() << 8) | (b[off + 2].to_u32() << 16) | (b[off + 3].to_u32() << 24)
 }
 

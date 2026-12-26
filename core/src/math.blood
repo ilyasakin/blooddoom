@@ -78,7 +78,7 @@ pub fn det_atan2(y: f64, x: f64) -> f64 {
 
 /// Pure deterministic Newton-Raphson sqrt(x).
 pub fn det_sqrt(x: f64) -> f64 {
-    if x <= 0.0 {
+    if !(x > 0.0) {
         return 0.0
     }
     let g = if x > 1.0 { x * 0.5 } else { 1.0 }
@@ -89,7 +89,14 @@ pub fn det_sqrt(x: f64) -> f64 {
 }
 
 pub fn wrap_angle(a: f64) -> f64 {
+    if !(a == a) || a > 1000000000000.0 || a < -1000000000000.0 {
+        return 0.0
+    }
     let x = a
+    if x > 100.0 || x < -100.0 {
+        let k = floor_i64((x + PI) / TAU)
+        x = x - k.to_f64() * TAU
+    }
     while x > PI {
         x = x - TAU
     }
