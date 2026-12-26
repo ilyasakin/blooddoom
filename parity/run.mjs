@@ -7,15 +7,23 @@
  *      - Native CLI (`dist/blooddoom --run-seq`)
  *      - Wasm batch (`blooddoom_run_seq` / `blooddoom_run_seq_ex`)
  *      - Wasm persistent (`blooddoom_create` + `blooddoom_snapshot` / `blooddoom_step` + `blooddoom_destroy`)
- *   3. Full EngineStatus JSON equality AND byte-identical 320x200 RGBA framebuffer pixels.
- *   4. Both built-in demo WAD and real Freedoom Phase 1 (`freedoom1.wad`) E1M1 (when present),
- *      plus a persistent Wasm frame-time benchmark on E1M1.
+ *   3. Fast interactive Wasm exports (`blooddoom_tick_only` + `blooddoom_render_interp`)
+ *      produce byte-exact 320x200 RGBA pixels matching `blooddoom_step` at alpha=1.0, extra_yaw=0.
+ *   4. Authentic WAD `.MUS` / MIDI music & DMX `DS*` PCM SFX parsing (`web/doom-audio.js`).
+ *   5. Both built-in demo WAD, DOOM Shareware v1.9 (`doom1.wad`) E1M1, and Freedoom Phase 1 (`freedoom1.wad`) E1M1,
+ *      plus persistent Wasm frame-time benchmarks (`blooddoom_step` & `blooddoom_render_interp`).
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
+import {
+  decodeDmxSound,
+  mapNameToMusicLump,
+  parseMusicLump,
+  parseWadAudioLumps,
+} from '../web/doom-audio.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, '..');
@@ -186,7 +194,44 @@ async function createWasmHarness() {
     }
   }
 
-  function benchmarkPersistent(wadBytes, frames = 60) {
+  function hasFastExports() {
+    return (
+      typeof e.blooddoom_tick_only === 'function' &&
+      typeof e.blooddoom_render_interp === 'function'
+    );
+  }
+
+  function runFastInterp(seq, wadBytes = null) {
+    const wad = allocWad(wadBytes);
+    let handle = 0n;
+    try {
+      handle = e.blooddoom_create(wad.ptr, wad.len);
+      if (handle === 0n) throw new Error('blooddoom_create returned 0');
+    } finally {
+      if (wad.ptr) e.blood_free(wad.ptr, wad.len);
+    }
+    try {
+      let lastSfx = 0;
+      for (const mask of seq) {
+        const sfx = Number(e.blooddoom_tick_only(handle, mask >>> 0, 0));
+        if (sfx < 0) throw new Error(`blooddoom_tick_only error code ${sfx}`);
+        lastSfx = sfx >>> 0;
+      }
+      const n = Number(
+        e.blooddoom_render_interp(handle, 1.0, 0, rgbaPtr, FB_BYTES, statusPtr, STATUS_CAP),
+      );
+      if (n < 0) throw new Error(`blooddoom_render_interp error code ${n}`);
+      const raw = dec.decode(new Uint8Array(e.memory.buffer, statusPtr, n)).trim();
+      const status = JSON.parse(raw);
+      const rgba = Buffer.from(new Uint8Array(e.memory.buffer, rgbaPtr, FB_BYTES));
+      return { raw, status, lastSfx, rgba };
+    } finally {
+      const d = Number(e.blooddoom_destroy(handle));
+      if (d !== 0) throw new Error(`blooddoom_destroy failed (${d})`);
+    }
+  }
+
+  function benchmarkPersistent(wadBytes, frames = 120) {
     const wad = allocWad(wadBytes);
     const tCreate0 = performance.now();
     let handle = 0n;
@@ -198,20 +243,82 @@ async function createWasmHarness() {
     }
     const createMs = performance.now() - tCreate0;
     try {
+      // Warmup
+      for (let i = 0; i < 10; i++) {
+        e.blooddoom_step(handle, FWD, 0, rgbaPtr, FB_BYTES, statusPtr, STATUS_CAP);
+      }
+
       const t0 = performance.now();
       for (let i = 0; i < frames; i++) {
         const mask = i % 2 === 0 ? FWD : (FWD | RIGHT);
         const n = Number(e.blooddoom_step(handle, mask, 0, rgbaPtr, FB_BYTES, statusPtr, STATUS_CAP));
         if (n < 0) throw new Error(`benchmark step failed (${n})`);
       }
-      const totalMs = performance.now() - t0;
-      return { createMs, frames, totalMs, avgMs: totalMs / frames, fps: (frames * 1000) / totalMs };
+      const stepTotalMs = performance.now() - t0;
+
+      let interpAvgMs = 0;
+      let interpFps = 0;
+      if (hasFastExports()) {
+        const t1 = performance.now();
+        for (let i = 0; i < frames; i++) {
+          if (i % 4 === 0) {
+            const sfx = Number(e.blooddoom_tick_only(handle, FWD, 0));
+            if (sfx < 0) throw new Error(`benchmark tick_only failed (${sfx})`);
+          }
+          const alpha = (i % 4) / 4;
+          const n = Number(
+            e.blooddoom_render_interp(handle, alpha, 0, rgbaPtr, FB_BYTES, statusPtr, STATUS_CAP),
+          );
+          if (n < 0) throw new Error(`benchmark render_interp failed (${n})`);
+        }
+        const interpTotalMs = performance.now() - t1;
+        interpAvgMs = interpTotalMs / frames;
+        interpFps = (frames * 1000) / interpTotalMs;
+      }
+
+      return {
+        createMs,
+        frames,
+        totalMs: stepTotalMs,
+        avgMs: stepTotalMs / frames,
+        fps: (frames * 1000) / stepTotalMs,
+        interpAvgMs,
+        interpFps,
+      };
     } finally {
       e.blooddoom_destroy(handle);
     }
   }
 
-  return { runBatch, runPersistent, benchmarkPersistent };
+  return { runBatch, runPersistent, hasFastExports, runFastInterp, benchmarkPersistent };
+}
+
+function verifyWadAudio(wadBytes, label, expectedFormat) {
+  const { music, sfx } = parseWadAudioLumps(wadBytes);
+  const e1m1Lump = music.get(mapNameToMusicLump('E1M1'));
+  if (!e1m1Lump) {
+    throw new Error(`${label}: missing D_E1M1 music lump`);
+  }
+  const track = parseMusicLump(e1m1Lump);
+  if (track.format !== expectedFormat) {
+    throw new Error(`${label}: expected ${expectedFormat}, got ${track.format}`);
+  }
+  if (track.noteCount <= 0 || track.drumNoteCount <= 0 || !track.reachedEnd) {
+    throw new Error(`${label}: invalid D_E1M1 parse (${JSON.stringify(track.header)})`);
+  }
+  const requiredSfx = ['DSPISTOL', 'DSSHOTGN', 'DSDOROPN', 'DSITEMUP'];
+  for (const name of requiredSfx) {
+    const raw = sfx.get(name);
+    const dec = decodeDmxSound(raw);
+    if (!dec || dec.samples.length === 0) {
+      throw new Error(`${label}: failed to decode DMX SFX ${name}`);
+    }
+  }
+  console.log(
+    `  PASS  ${label} audio: ${music.size} tracks (D_E1M1 ${track.format}: ` +
+    `${track.noteCount} notes, ${track.drumNoteCount} drums, ${track.durationSec.toFixed(1)}s), ` +
+    `${sfx.size} DMX SFX lumps`
+  );
 }
 
 async function main() {
@@ -237,7 +344,19 @@ async function main() {
       const pJson = pRes.raw;
       const rgbaEq = Buffer.compare(bRes.rgba, pRes.rgba) === 0;
 
-      if (nJson === bJson && nJson === pJson && rgbaEq && nRes.hashStr !== '0') {
+      let fastOk = true;
+      if (wasm.hasFastExports()) {
+        const fRes = wasm.runFastInterp(c.seq, wadBytes);
+        const fastRgbaEq = Buffer.compare(pRes.rgba, fRes.rgba) === 0;
+        const fastHashZero = fRes.status.frame_hash === 0;
+        const fastPosEq =
+          fRes.status.player_x === pRes.status.player_x &&
+          fRes.status.player_y === pRes.status.player_y &&
+          fRes.status.ticks === pRes.status.ticks;
+        fastOk = fastRgbaEq && fastHashZero && fastPosEq;
+      }
+
+      if (nJson === bJson && nJson === pJson && rgbaEq && fastOk && nRes.hashStr !== '0') {
         passed++;
         console.log(`  PASS  ${c.name.padEnd(56)} hash=${nRes.hashStr} pos=(${nRes.status.player_x},${nRes.status.player_y})`);
       } else {
@@ -246,7 +365,7 @@ async function main() {
         console.error(`    native:     ${nJson}`);
         console.error(`    wasm batch: ${bJson}`);
         console.error(`    wasm pers.: ${pJson}`);
-        console.error(`    rgba exact: ${rgbaEq}`);
+        console.error(`    rgba exact: ${rgbaEq}, fastOk: ${fastOk}`);
       }
     }
   }
@@ -258,14 +377,17 @@ async function main() {
   if (doom1Path) {
     const wadBytes = readFileSync(doom1Path);
     console.log(`\n--- DOOM Shareware v1.9 E1M1 Differential Parity (${doom1Path}, ${(wadBytes.length / 1048576).toFixed(2)} MiB) ---`);
+    verifyWadAudio(wadBytes, 'doom1.wad', 'mus');
     totalCases += doom1Cases.length;
     runSuite(doom1Cases, doom1Path, wadBytes);
 
-    const bench = wasm.benchmarkPersistent(wadBytes, 60);
+    const bench = wasm.benchmarkPersistent(wadBytes, 120);
     console.log(
       `\n  BENCH DOOM Shareware E1M1 persistent Wasm: create=${bench.createMs.toFixed(1)}ms, ` +
-      `${bench.frames} frames in ${bench.totalMs.toFixed(1)}ms ` +
-      `(${bench.avgMs.toFixed(2)} ms/frame = ${bench.fps.toFixed(1)} FPS)`
+      `step=${bench.avgMs.toFixed(2)} ms/frame (${bench.fps.toFixed(0)} FPS)` +
+      (bench.interpAvgMs > 0
+        ? `, render_interp=${bench.interpAvgMs.toFixed(2)} ms/frame (${bench.interpFps.toFixed(0)} FPS)`
+        : '')
     );
   }
 
@@ -273,20 +395,23 @@ async function main() {
   if (freedoomPath) {
     const wadBytes = readFileSync(freedoomPath);
     console.log(`\n--- Freedoom E1M1 Differential Parity (${freedoomPath}, ${(wadBytes.length / 1048576).toFixed(2)} MiB) ---`);
+    verifyWadAudio(wadBytes, 'freedoom1.wad', 'midi');
     totalCases += freedoomCases.length;
     runSuite(freedoomCases, freedoomPath, wadBytes);
 
-    const bench = wasm.benchmarkPersistent(wadBytes, 60);
+    const bench = wasm.benchmarkPersistent(wadBytes, 120);
     console.log(
       `\n  BENCH Freedoom E1M1 persistent Wasm: create=${bench.createMs.toFixed(1)}ms, ` +
-      `${bench.frames} frames in ${bench.totalMs.toFixed(1)}ms ` +
-      `(${bench.avgMs.toFixed(2)} ms/frame = ${bench.fps.toFixed(1)} FPS)`
+      `step=${bench.avgMs.toFixed(2)} ms/frame (${bench.fps.toFixed(0)} FPS)` +
+      (bench.interpAvgMs > 0
+        ? `, render_interp=${bench.interpAvgMs.toFixed(2)} ms/frame (${bench.interpFps.toFixed(0)} FPS)`
+        : '')
     );
   } else {
     console.log('\n  INFO  assets/freedoom1.wad not found yet; skipping Freedoom E1M1 suite.');
   }
 
-  console.log(`\n=== blooddoom Native == Wasm (Batch + Persistent) Parity: ${passed}/${totalCases} ===`);
+  console.log(`\n=== blooddoom Native == Wasm (Batch + Persistent + FastInterp) Parity: ${passed}/${totalCases} ===`);
   if (failed > 0) process.exit(1);
 }
 

@@ -4,21 +4,21 @@ priv fn create_engine_from_slice(wad: [u8]) -> blooddoom.Engine fails { blooddoo
     if wad.len() == 0 {
         blooddoom.Engine.from_demo()?
     } else {
-        let wvec = Vec.with_capacity<u8>(wad.len())
-        for i in 0..wad.len() {
-            wvec.push(wad[i])
-        }
-        blooddoom.Engine.from_wad_bytes(wvec)?
+        let buf = std.bytes.Bytes.with_capacity(wad.len())
+        buf.push_bytes(wad)
+        blooddoom.Engine.from_wad_bytes(std.bytes.Bytes.into_vec(move buf))?
     }
 }
 
-priv fn write_outputs(eng: blooddoom.Engine, mut out_rgba: [u8], mut out_status: [u8]) -> i64 {
+priv fn write_outputs_with_status(
+    eng: blooddoom.Engine,
+    status: str,
+    mut out_rgba: [u8],
+    mut out_status: [u8],
+) -> i64 {
     if out_rgba.len() >= blooddoom.FB_BYTES {
-        for i in 0..blooddoom.FB_BYTES {
-            out_rgba[i] = eng.fb.rgba[i]
-        }
+        let _ = std.slice.copy_bytes(mut out_rgba, eng.fb.rgba.view_of())
     }
-    let status = eng.status_json()
     let n = status.len()
     if n > out_status.len() {
         return -(n.to_i64())
@@ -27,6 +27,10 @@ priv fn write_outputs(eng: blooddoom.Engine, mut out_rgba: [u8], mut out_status:
         out_status[i] = status.byte(i)
     }
     n.to_i64()
+}
+
+priv fn write_outputs(eng: blooddoom.Engine, mut out_rgba: [u8], mut out_status: [u8]) -> i64 {
+    write_outputs_with_status(eng, eng.status_json(), mut out_rgba, mut out_status)
 }
 
 /// Parses `wad` ONCE (or built-in demo IWAD when empty), initializes Engine + E1M1,
