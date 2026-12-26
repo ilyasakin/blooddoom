@@ -1,31 +1,18 @@
 namespace blooddoom.wasm
 
-/// Runs `inputs` (1 byte per tick, bitmask of INPUT_*) on either `wad` bytes
-/// (when non-empty) or the built-in demo IWAD (when empty).
-/// Writes 320x200 RGBA pixels into `out_rgba` (must be >= 256000 bytes) and
-/// JSON EngineStatus into `out_status`. Returns status JSON length, or <0 on error.
-@export("blooddoom_run_seq")
-pub fn blooddoom_run_seq(wad: [u8], inputs: [u8], mut out_rgba: [u8], mut out_status: [u8]) -> i64 {
-    let eng = if wad.len() == 0 {
-        try {
-            blooddoom.Engine.from_demo()?
-        } catch {
-            blooddoom.WadError { .. } => return -1
-        }
+priv fn create_engine_from_slice(wad: [u8]) -> blooddoom.Engine fails { blooddoom.WadError } {
+    if wad.len() == 0 {
+        blooddoom.Engine.from_demo()?
     } else {
         let wvec = Vec.with_capacity<u8>(wad.len())
         for i in 0..wad.len() {
             wvec.push(wad[i])
         }
-        try {
-            blooddoom.Engine.from_wad_bytes(wvec)?
-        } catch {
-            blooddoom.WadError { .. } => return -2
-        }
+        blooddoom.Engine.from_wad_bytes(wvec)?
     }
-    for i in 0..inputs.len() {
-        eng.step(inputs[i].to_u32())
-    }
+}
+
+priv fn write_outputs(eng: blooddoom.Engine, mut out_rgba: [u8], mut out_status: [u8]) -> i64 {
     if out_rgba.len() >= blooddoom.FB_BYTES {
         for i in 0..blooddoom.FB_BYTES {
             out_rgba[i] = eng.fb.rgba[i]
@@ -42,35 +29,103 @@ pub fn blooddoom_run_seq(wad: [u8], inputs: [u8], mut out_rgba: [u8], mut out_st
     n.to_i64()
 }
 
-/// Renders a single frame directly at player pose `(px, py, angle)` for smooth
-/// 60 FPS interactive browser rendering without replaying tick history.
-@export("blooddoom_render_pose")
-pub fn blooddoom_render_pose(wad: [u8], px: f64, py: f64, angle: f64, mut out_rgba: [u8]) -> i64 {
-    let eng = if wad.len() == 0 {
-        try {
-            blooddoom.Engine.from_demo()?
-        } catch {
-            blooddoom.WadError { .. } => return -1
-        }
+/// Parses `wad` ONCE (or built-in demo IWAD when empty), initializes Engine + E1M1,
+/// stores it persistently on the Wasm heap, and returns a non-zero opaque handle
+/// (or 0 on error).
+@export("blooddoom_create")
+pub fn blooddoom_create(wad: [u8]) -> u64 {
+    let eng = try {
+        create_engine_from_slice(wad)?
+    } catch {
+        blooddoom.WadError { .. } => return 0
+    }
+    match std.hot.try_box_new(move eng) {
+        .Ok(raw) => raw
+        .Err(_) => 0
+    }
+}
+
+/// Copies the current 320x200 RGBA framebuffer and JSON status for `handle` without
+/// advancing a simulation tick. Returns status JSON length, or < 0 on error.
+@export("blooddoom_snapshot")
+pub fn blooddoom_snapshot(handle: u64, mut out_rgba: [u8], mut out_status: [u8]) -> i64 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<blooddoom.Engine>(handle) else {
+        return -2
+    }
+    let n = write_outputs(eng, mut out_rgba, mut out_status)
+    std.hot.box_put(handle, move eng)
+    n
+}
+
+/// Advances persistent engine `handle` by 1 tick with `input_mask` and `turn_mrad`,
+/// then copies 320x200 RGBA + JSON status. Returns status JSON length, or < 0 on error.
+@export("blooddoom_step")
+pub fn blooddoom_step(
+    handle: u64,
+    input_mask: u32,
+    turn_mrad: i32,
+    mut out_rgba: [u8],
+    mut out_status: [u8],
+) -> i64 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<blooddoom.Engine>(handle) else {
+        return -2
+    }
+    if turn_mrad != 0 {
+        eng.player.angle = blooddoom.wrap_angle(eng.player.angle + turn_mrad.to_f64() * 0.001)
+    }
+    eng.step(input_mask)
+    let n = write_outputs(eng, mut out_rgba, mut out_status)
+    std.hot.box_put(handle, move eng)
+    n
+}
+
+/// Frees persistent engine `handle`. Returns 0 on success or < 0 if invalid.
+@export("blooddoom_destroy")
+pub fn blooddoom_destroy(handle: u64) -> i64 {
+    if handle == 0 {
+        return -1
+    }
+    if std.hot.try_box_drop<blooddoom.Engine>(handle) {
+        0
     } else {
-        let wvec = Vec.with_capacity<u8>(wad.len())
-        for i in 0..wad.len() {
-            wvec.push(wad[i])
-        }
-        try {
-            blooddoom.Engine.from_wad_bytes(wvec)?
-        } catch {
-            blooddoom.WadError { .. } => return -2
-        }
+        -2
     }
-    eng.player.x = px
-    eng.player.y = py
-    eng.player.angle = angle
-    blooddoom.render_frame(eng.map, px, py, 0.0, angle, mut eng.fb)
-    if out_rgba.len() >= blooddoom.FB_BYTES {
-        for i in 0..blooddoom.FB_BYTES {
-            out_rgba[i] = eng.fb.rgba[i]
-        }
+}
+
+/// Runs `inputs` (1 byte per tick, bitmask of INPUT_*) on either `wad` bytes
+/// (when non-empty) or the built-in demo IWAD (when empty).
+/// Writes 320x200 RGBA pixels into `out_rgba` (must be >= 256000 bytes) and
+/// JSON EngineStatus into `out_status`. Returns status JSON length, or <0 on error.
+@export("blooddoom_run_seq")
+pub fn blooddoom_run_seq(wad: [u8], inputs: [u8], mut out_rgba: [u8], mut out_status: [u8]) -> i64 {
+    let eng = try {
+        create_engine_from_slice(wad)?
+    } catch {
+        blooddoom.WadError { .. } => return if wad.len() == 0 { -1 } else { -2 }
     }
-    0
+    for i in 0..inputs.len() {
+        eng.step(inputs[i].to_u32())
+    }
+    write_outputs(eng, mut out_rgba, mut out_status)
+}
+
+/// Runs `inputs` (full u32 bitmask per tick) on `wad` (or built-in demo IWAD when empty).
+/// Writes 320x200 RGBA pixels + JSON status. Returns status JSON length, or <0 on error.
+@export("blooddoom_run_seq_ex")
+pub fn blooddoom_run_seq_ex(wad: [u8], inputs: [u32], mut out_rgba: [u8], mut out_status: [u8]) -> i64 {
+    let eng = try {
+        create_engine_from_slice(wad)?
+    } catch {
+        blooddoom.WadError { .. } => return if wad.len() == 0 { -1 } else { -2 }
+    }
+    for i in 0..inputs.len() {
+        eng.step(inputs[i])
+    }
+    write_outputs(eng, mut out_rgba, mut out_status)
 }

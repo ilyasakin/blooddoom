@@ -1,6 +1,334 @@
 namespace blooddoom.cli
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+// Input bitmasks matching core/src/engine.blood (extended gameplay contract)
+const CLI_INPUT_FORWARD: u32 = 1
+const CLI_INPUT_BACK: u32 = 2
+const CLI_INPUT_TURN_LEFT: u32 = 4
+const CLI_INPUT_TURN_RIGHT: u32 = 8
+const CLI_INPUT_STRAFE_LEFT: u32 = 16
+const CLI_INPUT_STRAFE_RIGHT: u32 = 32
+const CLI_INPUT_USE: u32 = 64
+const CLI_INPUT_FIRE: u32 = 128
+const CLI_INPUT_RUN: u32 = 256
+const CLI_INPUT_WEAPON_1: u32 = 512
+const CLI_INPUT_WEAPON_2: u32 = 1024
+const CLI_INPUT_WEAPON_3: u32 = 2048
+const CLI_INPUT_WEAPON_4: u32 = 4096
+
+priv fn load_engine(wad_path: Option<str>) -> blooddoom.Engine needs { std.sys.Fs } fails { std.sys.IoError, blooddoom.WadError } {
+    match wad_path {
+        .Some(path) => {
+            let bytes = std.sys.Fs.read(path)?
+            blooddoom.Engine.from_wad_bytes(bytes)?
+        }
+        .None => blooddoom.Engine.from_demo()?
+    }
+}
+
+priv fn step_seq_str(mut eng: blooddoom.Engine, seq_arg: str) {
+    if seq_arg == "none" || seq_arg.is_empty() {
+        return
+    }
+    let parts = seq_arg.split(",")
+    for p in parts {
+        let mask = try {
+            std.num.parse_u64(p)?.to_u32()
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0
+        }
+        eng.step(mask)
+    }
+}
+
+/// Renders a responsive `cols x rows` UTF-8 truecolor half-block ANSI frame
+/// directly from `eng.fb.rgba` (zero allocations inside inner loops).
+priv fn render_ansi_sized(eng: blooddoom.Engine, cols: u64, rows: u64) -> str {
+    let w: u64 = if cols < 20 { 20 } else if cols > 160 { 160 } else { cols }
+    let h: u64 = if rows < 10 { 10 } else if rows > 100 { 100 } else { rows }
+    let out = std.bytes.Bytes.with_capacity(w * h * 26 + 64)
+    let sw = blooddoom.SCREEN_W
+    let sh = blooddoom.SCREEN_H
+    let h2 = h * 2
+    for r in 0..h {
+        let y_top = (r * 2) * sh / h2
+        let y_bot = (r * 2 + 1) * sh / h2
+        for c in 0..w {
+            let x = c * sw / w
+            let pt = (y_top * sw + x) * 4
+            let pb = (y_bot * sw + x) * 4
+            out.push_str("\x1b[38;2;")
+            out.push_u64(eng.fb.rgba[pt].to_u64())
+            out.push_byte(';')
+            out.push_u64(eng.fb.rgba[pt + 1].to_u64())
+            out.push_byte(';')
+            out.push_u64(eng.fb.rgba[pt + 2].to_u64())
+            out.push_str(";48;2;")
+            out.push_u64(eng.fb.rgba[pb].to_u64())
+            out.push_byte(';')
+            out.push_u64(eng.fb.rgba[pb + 1].to_u64())
+            out.push_byte(';')
+            out.push_u64(eng.fb.rgba[pb + 2].to_u64())
+            out.push_str("m▀")
+        }
+        out.push_str("\x1b[0m\r\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn query_term_size() -> (u64, u64) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(1)
+    let ws: (u64, u64) = try {
+        let s = std.sys.Tty.winsize(fd)?
+        (s.cols.to_u64(), s.rows.to_u64())
+    } catch {
+        std.sys.IoError { .. } => (80, 25)
+    }
+    let _ = std.os.into_raw(move fd)
+    ws
+}
+
+priv fn run_play_mode(wad_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    let eng = try {
+        load_engine(wad_path)?
+    } catch {
+        blooddoom.WadError { message } => {
+            std.sys.Stdio.eprintln("blooddoom: $message")
+            return 1
+        }
+        _ => ?
+    }
+
+    let is_tty = std.sys.Stdio.is_tty(0)
+    let saved_mode: Option<std.sys.TtyMode> = if is_tty {
+        let fd0 = std.os.from_raw(0)
+        let m: Option<std.sys.TtyMode> = try {
+            .Some(std.sys.Tty.raw_mode(fd0)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let _ = std.os.into_raw(move fd0)
+        m
+    } else {
+        .None
+    }
+
+    // Watch SIGINT/SIGTERM so terminal is ALWAYS restored cleanly on Ctrl-C
+    let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+
+    // Enter alternate screen & hide cursor when attached to a TTY
+    if is_tty {
+        let _entered = try {
+            std.sys.Stdio.write_out("\x1b[?1049h\x1b[?25l\x1b[2J")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    // Always restore terminal state on any exit path
+    defer {
+        if is_tty {
+            let _restored_scr = try {
+                std.sys.Stdio.write_out("\x1b[0m\x1b[?25h\x1b[?1049l")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        if saved_mode is .Some(orig) {
+            let fd0 = std.os.from_raw(0)
+            let _restored_tty = try {
+                std.sys.Tty.restore(fd0, orig)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _ = std.os.into_raw(move fd0)
+        }
+        let _closed_sig = try {
+            std.sys.Signals.close(move sig_watcher)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    let poller = std.sys.Poll.open()?
+    defer {
+        let _closed_poll = try {
+            std.sys.Poll.close(mut poller)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    let poll_registered = try {
+        std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let inbuf = std.bytes.Bytes.with_capacity(128)
+    let outbuf = std.bytes.Bytes.with_capacity(131072)
+
+    // Short hold-decay counters (ticks) for smooth terminal movement without key-up events
+    let hold_fwd: u32 = 0
+    let hold_back: u32 = 0
+    let hold_left: u32 = 0
+    let hold_right: u32 = 0
+    let hold_sleft: u32 = 0
+    let hold_sright: u32 = 0
+    let hold_run: u32 = 0
+
+    let running = true
+    let frame_ns: u64 = 28571428 // ~35 Hz DOOM tic
+
+    while running {
+        let tick_start = std.sys.Clock.now()
+
+        // Check signals
+        let got_sig: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(sig_watcher)? } catch { std.sys.IoError { .. } => .None }
+        if got_sig.is_some() {
+            running = false
+            break
+        }
+
+        // Draw frame to terminal
+        let tsize: (u64, u64) = if is_tty { query_term_size() } else { (80, 25) }
+        let (tcols, trows) = tsize
+        let draw_rows = if trows > 2 { trows - 1 } else { 10 }
+        let ansi = render_ansi_sized(eng, tcols, draw_rows)
+        let st = eng.status()
+        outbuf.clear()
+        if is_tty {
+            outbuf.push_str("\x1b[H")
+        }
+        outbuf.push_str(ansi)
+        outbuf.push_str("\x1b[7m BLOODDOOM | ")
+        outbuf.push_str(st.map_name)
+        outbuf.push_str(" | tick ")
+        outbuf.push_u64(st.ticks)
+        outbuf.push_str(" | pos (")
+        outbuf.push_i64(st.player_x)
+        outbuf.push_str(",")
+        outbuf.push_i64(st.player_y)
+        outbuf.push_str(") | WASD/Arrows E/Space:Use F:Fire 1-4:Wpn Q/Esc:Quit \x1b[0m\x1b[K")
+        let wrote_ok = std.sys.Stdio.write_out_or_broken_pipe(outbuf.view_of())?
+        if !wrote_ok {
+            running = false
+            break
+        }
+
+        // Non-blocking / frame-budget input polling
+        let tap_mask: u32 = 0
+        if poll_registered {
+            let elapsed = std.sys.Clock.now() - tick_start
+            let wait_ns = if elapsed < frame_ns { frame_ns - elapsed } else { 0 }
+            let nready = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+            } catch {
+                std.sys.IoError { .. } => 0
+            }
+            if nready > 0 {
+                inbuf.clear()
+                let nread = try {
+                    std.sys.Stdio.read_in_max(mut inbuf, 64)?
+                } catch {
+                    std.sys.IoError { .. } => 0
+                }
+                if nread == 0 {
+                    // EOF on stdin (e.g. piped input finished or /dev/null) -> clean exit
+                    running = false
+                } else {
+                    let bytes = inbuf.view_of()
+                    let i: u64 = 0
+                    while i < bytes.len() {
+                        let b = bytes[i]
+                        if b == 3 || b == 'q' || b == 'Q' {
+                            running = false
+                            break
+                        } else if b == 27 {
+                            // Escape sequence or bare Esc
+                            if i + 2 < bytes.len() && bytes[i + 1] == '[' {
+                                let code = bytes[i + 2]
+                                if code == 'A' { hold_fwd = 4 }
+                                else if code == 'B' { hold_back = 4 }
+                                else if code == 'C' { hold_right = 3 }
+                                else if code == 'D' { hold_left = 3 }
+                                i += 3
+                                continue
+                            } else {
+                                running = false
+                                break
+                            }
+                        } else if b == 'w' { hold_fwd = 4 }
+                        else if b == 'W' { hold_fwd = 4; hold_run = 4 }
+                        else if b == 's' { hold_back = 4 }
+                        else if b == 'S' { hold_back = 4; hold_run = 4 }
+                        else if b == 'a' { hold_sleft = 4 }
+                        else if b == 'A' { hold_sleft = 4; hold_run = 4 }
+                        else if b == 'd' { hold_sright = 4 }
+                        else if b == 'D' { hold_sright = 4; hold_run = 4 }
+                        else if b == 'j' || b == 'J' { hold_left = 3 }
+                        else if b == 'l' || b == 'L' { hold_right = 3 }
+                        else if b == 'e' || b == 'E' || b == ' ' { tap_mask = tap_mask | CLI_INPUT_USE }
+                        else if b == 'f' || b == 'F' || b == '\r' || b == '\n' { tap_mask = tap_mask | CLI_INPUT_FIRE }
+                        else if b == '1' { tap_mask = tap_mask | CLI_INPUT_WEAPON_1 }
+                        else if b == '2' { tap_mask = tap_mask | CLI_INPUT_WEAPON_2 }
+                        else if b == '3' { tap_mask = tap_mask | CLI_INPUT_WEAPON_3 }
+                        else if b == '4' { tap_mask = tap_mask | CLI_INPUT_WEAPON_4 }
+                        i += 1
+                    }
+                }
+            }
+        } else {
+            // Non-pollable stdin (e.g. regular file /dev/null): read once and exit cleanly on EOF
+            inbuf.clear()
+            let nread = try {
+                std.sys.Stdio.read_in_max(mut inbuf, 64)?
+            } catch {
+                std.sys.IoError { .. } => 0
+            }
+            if nread == 0 {
+                running = false
+            } else {
+                let bytes = inbuf.view_of()
+                for idx in 0..bytes.len() {
+                    let b = bytes[idx]
+                    if b == 3 || b == 27 || b == 'q' || b == 'Q' {
+                        running = false
+                    }
+                }
+            }
+        }
+
+        if !running {
+            break
+        }
+
+        let mask: u32 = tap_mask
+        if hold_fwd > 0 { mask = mask | CLI_INPUT_FORWARD; hold_fwd -= 1 }
+        if hold_back > 0 { mask = mask | CLI_INPUT_BACK; hold_back -= 1 }
+        if hold_left > 0 { mask = mask | CLI_INPUT_TURN_LEFT; hold_left -= 1 }
+        if hold_right > 0 { mask = mask | CLI_INPUT_TURN_RIGHT; hold_right -= 1 }
+        if hold_sleft > 0 { mask = mask | CLI_INPUT_STRAFE_LEFT; hold_sleft -= 1 }
+        if hold_sright > 0 { mask = mask | CLI_INPUT_STRAFE_RIGHT; hold_sright -= 1 }
+        if hold_run > 0 { mask = mask | CLI_INPUT_RUN; hold_run -= 1 }
+
+        eng.step(mask)
+
+        let total_elapsed = std.sys.Clock.now() - tick_start
+        if total_elapsed < frame_ns {
+            std.sys.Clock.sleep(std.time.nanos(frame_ns - total_elapsed))
+        }
+    }
+
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() >= 1 && args[0] == "--demo-ansi" {
@@ -15,70 +343,70 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
             std.sys.Stdio.write_out(eng.to_ansi_halfblock())?
             return 0
         }
+        if args.len() >= 1 && args[0] == "--play" {
+            let wad_path: Option<str> = if args.len() >= 2 { .Some(args[1].clone()) } else { .None }
+            return run_play_mode(wad_path)?
+        }
         if args.len() >= 1 && args[0] == "--run-seq" {
             // Usage: blooddoom --run-seq <comma-separated-input-masks|none> [wad_path]
             let seq_arg = if args.len() >= 2 { args[1].clone() } else { "none" }
-            let eng = if args.len() >= 3 {
-                let bytes = std.sys.Fs.read(args[2])?
-                try {
-                    blooddoom.Engine.from_wad_bytes(bytes)?
-                } catch {
-                    blooddoom.WadError { message } => {
-                        std.sys.Stdio.eprintln("blooddoom: $message")
-                        return 1
-                    }
+            let wad_path: Option<str> = if args.len() >= 3 { .Some(args[2].clone()) } else { .None }
+            let eng = try {
+                load_engine(wad_path)?
+            } catch {
+                blooddoom.WadError { message } => {
+                    std.sys.Stdio.eprintln("blooddoom: $message")
+                    return 1
                 }
-            } else {
-                try {
-                    blooddoom.Engine.from_demo()?
-                } catch {
-                    blooddoom.WadError { message } => {
-                        std.sys.Stdio.eprintln("blooddoom: $message")
-                        return 1
-                    }
-                }
+                _ => ?
             }
-            if seq_arg != "none" && !seq_arg.is_empty() {
-                let parts = seq_arg.split(",")
-                for p in parts {
-                    let mask = try {
-                        std.num.parse_u64(p)?.to_u32()
-                    } catch {
-                        std.Malformed { .. } | std.Overflow { .. } => 0
-                    }
-                    eng.step(mask)
-                }
-            }
+            step_seq_str(mut eng, seq_arg)
             std.sys.Stdio.write_out(eng.status_json())?
             return 0
         }
         if args.len() >= 2 && args[0] == "--dump-ppm" {
+            // Usage: blooddoom --dump-ppm <out.ppm> [wad_path] [--ticks N] [--seq <masks>]
             let out_path = args[1]
-            let eng = if args.len() >= 3 {
-                let bytes = std.sys.Fs.read(args[2])?
-                try {
-                    blooddoom.Engine.from_wad_bytes(bytes)?
-                } catch {
-                    blooddoom.WadError { message } => {
-                        std.sys.Stdio.eprintln("blooddoom: $message")
-                        return 1
+            let wad_path: Option<str> = .None
+            let seq_arg = ""
+            let extra_ticks: u64 = 0
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--seq" && i + 1 < args.len() {
+                    seq_arg = args[i + 1].clone()
+                    i += 2
+                } else if args[i] == "--ticks" && i + 1 < args.len() {
+                    extra_ticks = try {
+                        std.num.parse_u64(args[i + 1])?
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => 0
                     }
+                    i += 2
+                } else {
+                    wad_path = .Some(args[i].clone())
+                    i += 1
                 }
-            } else {
-                try {
-                    blooddoom.Engine.from_demo()?
-                } catch {
-                    blooddoom.WadError { message } => {
-                        std.sys.Stdio.eprintln("blooddoom: $message")
-                        return 1
-                    }
+            }
+            let eng = try {
+                load_engine(wad_path)?
+            } catch {
+                blooddoom.WadError { message } => {
+                    std.sys.Stdio.eprintln("blooddoom: $message")
+                    return 1
                 }
+                _ => ?
+            }
+            if !seq_arg.is_empty() {
+                step_seq_str(mut eng, seq_arg)
+            }
+            for _t in 0..extra_ticks {
+                eng.step(0)
             }
             std.sys.Fs.write(out_path, eng.to_ppm())?
             std.sys.Stdio.write_out(eng.status_json())?
             return 0
         }
-        std.sys.Stdio.eprintln("usage: blooddoom --demo-ansi | --run-seq <masks|none> [wad] | --dump-ppm <out.ppm> [wad]")
+        std.sys.Stdio.eprintln("usage: blooddoom --play [wad] | --demo-ansi | --run-seq <masks|none> [wad] | --dump-ppm <out.ppm> [wad] [--ticks N] [--seq <masks>]")
         2
     }
 }

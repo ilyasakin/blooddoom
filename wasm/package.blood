@@ -4,8 +4,12 @@ Package {
     caps: []
     ffi: Ffi {
         symbols: [
+            "blooddoom_create"
+            "blooddoom_snapshot"
+            "blooddoom_step"
+            "blooddoom_destroy"
             "blooddoom_run_seq"
-            "blooddoom_render_pose"
+            "blooddoom_run_seq_ex"
         ]
     }
     deps: [

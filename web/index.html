@@ -3,91 +3,563 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>blooddoom — Pure Blood DOOM Engine (Wasm)</title>
+  <title>BLOODDOOM — Pure Blood DOOM Engine (WebAssembly)</title>
   <style>
+    :root {
+      --bg: #09080a;
+      --panel: #141114;
+      --panel-hi: #1e181b;
+      --border: #3d1618;
+      --blood: #e53935;
+      --blood-glow: rgba(229, 57, 53, 0.32);
+      --gold: #f0b429;
+      --text: #efe6e1;
+      --muted: #9b8c85;
+    }
+    * { box-sizing: border-box; }
     body {
-      margin: 0; background: #0a090b; color: #e8e0dc;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      display: flex; flex-direction: column; align-items: center; padding: 20px; gap: 12px;
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at 50% 0%, rgba(120, 18, 18, 0.24), transparent 55%),
+        var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 18px 16px 28px;
+      gap: 12px;
     }
-    h1 { margin: 0; color: #e53935; letter-spacing: 0.08em; }
-    .meta { color: #9c8f88; font-size: 0.85rem; }
+    header {
+      width: 100%;
+      max-width: 960px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.55rem;
+      color: var(--blood);
+      letter-spacing: 0.14em;
+      text-shadow: 0 0 18px var(--blood-glow);
+    }
+    .tag {
+      font-size: 0.72rem;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: var(--panel);
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    button {
+      font: inherit;
+      font-size: 0.8rem;
+      color: var(--text);
+      background: var(--panel-hi);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: border-color 120ms, background 120ms, transform 60ms;
+    }
+    button:hover {
+      border-color: var(--blood);
+      background: #28191b;
+    }
+    button:active { transform: translateY(1px); }
+    button.primary {
+      background: #6c1416;
+      border-color: #a92325;
+      color: #fff;
+    }
+    button.primary:hover {
+      background: #891a1d;
+      border-color: var(--blood);
+    }
+    .stage-wrap {
+      position: relative;
+      width: 100%;
+      max-width: 960px;
+      aspect-ratio: 16 / 10;
+      background: #000;
+      border: 2px solid #5c1919;
+      border-radius: 4px;
+      box-shadow: 0 0 44px rgba(229, 57, 53, 0.22), 0 18px 40px rgba(0, 0, 0, 0.65);
+      overflow: hidden;
+      cursor: crosshair;
+    }
     canvas {
-      width: 640px; height: 400px; image-rendering: pixelated;
-      border: 2px solid #5c1919; box-shadow: 0 0 36px rgba(229, 57, 53, 0.25);
+      display: block;
+      width: 100%;
+      height: 100%;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
     }
-    .drop {
-      border: 1px dashed #5c1919; padding: 8px 16px; border-radius: 6px;
-      color: #c7b8b0; font-size: 0.85rem;
+    .lock-pill {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      font-size: 0.72rem;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: rgba(12, 10, 12, 0.78);
+      border: 1px solid rgba(229, 57, 53, 0.45);
+      color: #e9d9d2;
+      pointer-events: none;
+    }
+    .lock-pill.locked {
+      border-color: #4caf50;
+      color: #b9f6ca;
+    }
+    .drop-overlay {
+      position: absolute;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: rgba(20, 4, 6, 0.86);
+      border: 3px dashed var(--blood);
+      font-size: 1.15rem;
+      color: #fff;
+      letter-spacing: 0.06em;
+      pointer-events: none;
+    }
+    body.dragging .drop-overlay { display: flex; }
+
+    .stats {
+      width: 100%;
+      max-width: 960px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+      gap: 8px;
+    }
+    .stat {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 7px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .stat .label {
+      font-size: 0.66rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+    .stat .val {
+      font-size: 0.95rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .stat .val.hp { color: #ff6b6b; }
+    .stat .val.armor { color: #64b5f6; }
+    .stat .val.ammo { color: var(--gold); }
+    .stat .val.hash { font-size: 0.78rem; color: #c7b8b0; font-weight: 400; }
+
+    .keys-row { display: inline-flex; gap: 5px; align-items: center; }
+    .key-dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 2px;
+      opacity: 0.18;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+    }
+    .key-dot.on { opacity: 1; box-shadow: 0 0 8px currentColor; }
+    .key-dot.blue { background: #2979ff; color: #2979ff; }
+    .key-dot.yellow { background: #ffd600; color: #ffd600; }
+    .key-dot.red { background: #ff1744; color: #ff1744; }
+
+    .controls {
+      width: 100%;
+      max-width: 960px;
+      background: var(--panel);
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+      padding: 9px 14px;
+      font-size: 0.78rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .controls b { color: var(--text); }
+    #notice {
+      width: 100%;
+      max-width: 960px;
+      min-height: 1.1em;
+      font-size: 0.78rem;
+      color: var(--gold);
     }
   </style>
 </head>
 <body>
-  <h1>BLOODDOOM</h1>
-  <div class="meta" id="hud">Loading blooddoom.wasm...</div>
-  <canvas id="screen" width="320" height="200"></canvas>
-  <div class="drop" id="drop">
-    Controls: <b>W/S</b> Move · <b>A/D</b> Strafe · <b>←/→</b> Turn — Drop any <code>.wad</code> (e.g. <code>freedoom1.wad</code>) here!
-  </div>
-  <script type="module">
-    import { BloodDoomWasm, FB_W, FB_H } from './blooddoom.js';
+  <header>
+    <div class="brand">
+      <h1>BLOODDOOM</h1>
+      <span class="tag">Pure Blood · caps: [] · 0-import Wasm</span>
+    </div>
+    <div class="toolbar">
+      <button class="primary" id="btn-freedoom" title="Fetch ./freedoom1.wad or open file picker">Load Freedoom E1M1</button>
+      <button id="btn-open">Open .WAD</button>
+      <button id="btn-demo">Built-in Demo</button>
+      <button id="btn-mute" title="Toggle WebAudio SFX (M)">SFX: ON</button>
+      <button id="btn-fs" title="Fullscreen">Fullscreen</button>
+      <input type="file" id="wad-file" accept=".wad,.WAD" hidden />
+    </div>
+  </header>
 
+  <div class="stage-wrap" id="stage">
+    <canvas id="screen" width="320" height="200"></canvas>
+    <div class="lock-pill" id="lock-pill">Click canvas for Mouse Look (ESC releases)</div>
+    <div class="drop-overlay">Drop .WAD file (freedoom1.wad / doom1.wad) to load</div>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><span class="label">Map</span><span class="val" id="st-map">—</span></div>
+    <div class="stat"><span class="label">Health</span><span class="val hp" id="st-hp">100%</span></div>
+    <div class="stat"><span class="label">Armor</span><span class="val armor" id="st-armor">0%</span></div>
+    <div class="stat"><span class="label">Ammo / Wpn</span><span class="val ammo" id="st-ammo">50 · PISTOL</span></div>
+    <div class="stat"><span class="label">Kills / Keys</span><span class="val" id="st-kills">0/0</span></div>
+    <div class="stat"><span class="label">Perf / Tick</span><span class="val" id="st-fps">0 FPS</span></div>
+    <div class="stat"><span class="label">Parity Hash</span><span class="val hash" id="st-hash">—</span></div>
+  </div>
+
+  <div id="notice"></div>
+
+  <div class="controls">
+    <div>
+      <b>W/S</b> Move · <b>A/D</b> Strafe · <b>Mouse / ←→</b> Turn · <b>Shift</b> Run ·
+      <b>Space / E</b> Use/Doors · <b>Click / Ctrl</b> Fire · <b>1-4</b> Weapons · <b>M</b> Mute
+    </div>
+    <div>Drop any <code>.wad</code> onto the window</div>
+  </div>
+
+  <script type="module">
+    import { BloodDoomWasm, DoomAudio, FB_W, FB_H, INPUT, KEY } from './blooddoom.js';
+
+    const WEAPON_NAMES = { 1: 'FIST', 2: 'PISTOL', 3: 'SHOTGUN', 4: 'CHAINGUN' };
+
+    const stage = document.getElementById('stage');
     const canvas = document.getElementById('screen');
     const ctx = canvas.getContext('2d');
-    const hud = document.getElementById('hud');
     const img = ctx.createImageData(FB_W, FB_H);
+    const lockPill = document.getElementById('lock-pill');
+    const notice = document.getElementById('notice');
+    const fileInput = document.getElementById('wad-file');
+
+    const elMap = document.getElementById('st-map');
+    const elHp = document.getElementById('st-hp');
+    const elArmor = document.getElementById('st-armor');
+    const elAmmo = document.getElementById('st-ammo');
+    const elKills = document.getElementById('st-kills');
+    const elFps = document.getElementById('st-fps');
+    const elHash = document.getElementById('st-hash');
+    const btnMute = document.getElementById('btn-mute');
+
+    const audio = new DoomAudio();
     const engine = await BloodDoomWasm.load('./blooddoom.wasm');
 
-    let { status, pixels } = engine.runSequence([]);
-    img.data.set(pixels);
-    ctx.putImageData(img, 0, 0);
+    let wadLabel = 'demo.wad';
+    let lastStatus = null;
 
-    let px = status.player_x;
-    let py = status.player_y;
-    let angle = Math.PI / 2;
+    function setNotice(msg) {
+      notice.textContent = msg || '';
+    }
+
+    function updateHud(st, fps, stepMs) {
+      if (!st) return;
+      elMap.textContent = `${st.map_name} (${wadLabel})`;
+      const hp = st.health ?? 100;
+      const armor = st.armor ?? 0;
+      const ammo = st.ammo ?? 50;
+      const wpn = WEAPON_NAMES[st.weapon ?? 2] ?? 'PISTOL';
+      const kills = st.kills ?? 0;
+      const total = st.total_monsters ?? 0;
+      const km = st.keys_mask ?? 0;
+
+      elHp.textContent = st.alive === false ? 'DEAD (USE)' : `${hp}%`;
+      elArmor.textContent = `${armor}%`;
+      elAmmo.textContent = `${ammo} · ${wpn}`;
+      elKills.innerHTML =
+        `${kills}/${total} ` +
+        `<span class="keys-row">` +
+        `<span class="key-dot blue ${km & KEY.BLUE ? 'on' : ''}" title="Blue Key"></span>` +
+        `<span class="key-dot yellow ${km & KEY.YELLOW ? 'on' : ''}" title="Yellow Key"></span>` +
+        `<span class="key-dot red ${km & KEY.RED ? 'on' : ''}" title="Red Key"></span>` +
+        `</span>`;
+      elFps.textContent = `${fps} FPS · ${stepMs.toFixed(1)}ms`;
+      const rawHash = st.frame_hash_exact ?? BigInt(st.frame_hash ?? 0);
+      const hexHash = BigInt.asUintN(64, rawHash).toString(16).padStart(16, '0');
+      elHash.textContent = `0x${hexHash}`;
+    }
+
+    function drawFrame(res, fps = 60, stepMs = 0) {
+      lastStatus = res.status;
+      img.data.set(res.pixels);
+      ctx.putImageData(img, 0, 0);
+      if (res.status.sound_events) {
+        audio.playMask(res.status.sound_events);
+      }
+      updateHud(res.status, fps, stepMs);
+    }
+
+    function loadWad(bytes, label) {
+      try {
+        const t0 = performance.now();
+        const res = engine.create(bytes);
+        const ms = performance.now() - t0;
+        wadLabel = label;
+        drawFrame(res, 60, ms);
+        setNotice(`Loaded ${label} (${res.status.map_name}: ${res.status.linedefs} linedefs, ${res.status.sectors} sectors) in ${ms.toFixed(1)}ms`);
+      } catch (err) {
+        setNotice(`Error loading ${label}: ${err.message}`);
+      }
+    }
+
+    // Boot with built-in demo IWAD immediately (or Freedoom if served alongside)
+    loadWad(null, 'demo.wad');
+
+    // Controls state: held keys + edge-queued taps so quick presses never drop between 35Hz tics
     const keys = new Set();
+    let mouseDown = false;
+    let queuedBits = 0;
+    let pendingMouseX = 0;
+    const MOUSE_SENS_MRAD_PER_PX = 2.6;
 
-    window.addEventListener('keydown', (e) => keys.add(e.code));
-    window.addEventListener('keyup', (e) => keys.delete(e.code));
+    const PREVENT_CODES = new Set([
+      'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space',
+    ]);
 
+    function codeToBit(code) {
+      switch (code) {
+        case 'KeyW':
+        case 'ArrowUp': return INPUT.FORWARD;
+        case 'KeyS':
+        case 'ArrowDown': return INPUT.BACK;
+        case 'ArrowLeft': return INPUT.TURN_LEFT;
+        case 'ArrowRight': return INPUT.TURN_RIGHT;
+        case 'KeyA': return INPUT.STRAFE_LEFT;
+        case 'KeyD': return INPUT.STRAFE_RIGHT;
+        case 'Space':
+        case 'KeyE': return INPUT.USE;
+        case 'ControlLeft':
+        case 'ControlRight':
+        case 'KeyF': return INPUT.FIRE;
+        case 'ShiftLeft':
+        case 'ShiftRight': return INPUT.RUN;
+        case 'Digit1': return INPUT.WEAPON_1;
+        case 'Digit2': return INPUT.WEAPON_2;
+        case 'Digit3': return INPUT.WEAPON_3;
+        case 'Digit4': return INPUT.WEAPON_4;
+        default: return 0;
+      }
+    }
+
+    window.addEventListener('keydown', (e) => {
+      audio.unlock();
+      if (PREVENT_CODES.has(e.code)) e.preventDefault();
+      if (e.code === 'KeyM' && !e.repeat) {
+        const muted = audio.toggleMute();
+        btnMute.textContent = muted ? 'SFX: OFF' : 'SFX: ON';
+        return;
+      }
+      keys.add(e.code);
+      const bit = codeToBit(e.code);
+      if (bit) queuedBits |= bit;
+    });
+
+    window.addEventListener('keyup', (e) => {
+      keys.delete(e.code);
+    });
+
+    window.addEventListener('blur', () => {
+      keys.clear();
+      mouseDown = false;
+      queuedBits = 0;
+    });
+
+    // Pointer-lock mouse look & fire
+    canvas.addEventListener('click', () => {
+      audio.unlock();
+      if (document.pointerLockElement !== canvas && canvas.requestPointerLock) {
+        canvas.requestPointerLock();
+      }
+    });
+
+    document.addEventListener('pointerlockchange', () => {
+      const locked = document.pointerLockElement === canvas;
+      lockPill.textContent = locked ? 'Mouse Look ACTIVE (ESC releases)' : 'Click canvas for Mouse Look (ESC releases)';
+      lockPill.classList.toggle('locked', locked);
+    });
+
+    document.addEventListener('mousemove', (e) => {
+      if (document.pointerLockElement === canvas) {
+        pendingMouseX += e.movementX || 0;
+      }
+    });
+
+    window.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      audio.unlock();
+      if (document.pointerLockElement === canvas || e.target === canvas) {
+        mouseDown = true;
+        queuedBits |= INPUT.FIRE;
+      }
+    });
+
+    window.addEventListener('mouseup', (e) => {
+      if (e.button === 0) mouseDown = false;
+    });
+
+    // Toolbar buttons
+    btnMute.addEventListener('click', () => {
+      audio.unlock();
+      const muted = audio.toggleMute();
+      btnMute.textContent = muted ? 'SFX: OFF' : 'SFX: ON';
+    });
+
+    document.getElementById('btn-fs').addEventListener('click', () => {
+      audio.unlock();
+      if (stage.requestFullscreen) stage.requestFullscreen().catch(() => {});
+    });
+
+    document.getElementById('btn-demo').addEventListener('click', () => {
+      audio.unlock();
+      loadWad(null, 'demo.wad');
+    });
+
+    document.getElementById('btn-open').addEventListener('click', () => {
+      audio.unlock();
+      fileInput.click();
+    });
+
+    document.getElementById('btn-freedoom').addEventListener('click', async () => {
+      audio.unlock();
+      setNotice('Fetching Freedoom E1M1 (freedoom1.wad)...');
+      for (const candidate of ['./freedoom1.wad', '../assets/freedoom1.wad']) {
+        try {
+          const res = await fetch(candidate);
+          if (res.ok) {
+            const buf = new Uint8Array(await res.arrayBuffer());
+            if (buf.length > 12 && buf[0] === 0x49 && buf[1] === 0x57 && buf[2] === 0x41 && buf[3] === 0x44) {
+              loadWad(buf, 'freedoom1.wad');
+              return;
+            }
+          }
+        } catch (_) {
+          // try next path
+        }
+      }
+      setNotice('freedoom1.wad not served at ./freedoom1.wad — select your local freedoom1.wad file:');
+      fileInput.click();
+    });
+
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      const buf = new Uint8Array(await file.arrayBuffer());
+      loadWad(buf, file.name);
+      fileInput.value = '';
+    });
+
+    // Drag-and-drop .wad
+    let dragDepth = 0;
+    window.addEventListener('dragenter', (e) => {
+      e.preventDefault();
+      dragDepth++;
+      document.body.classList.add('dragging');
+    });
+    window.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) document.body.classList.remove('dragging');
+    });
     window.addEventListener('dragover', (e) => e.preventDefault());
     window.addEventListener('drop', async (e) => {
       e.preventDefault();
+      dragDepth = 0;
+      document.body.classList.remove('dragging');
+      audio.unlock();
       const file = e.dataTransfer?.files?.[0];
       if (!file) return;
       const buf = new Uint8Array(await file.arrayBuffer());
-      engine.setWadBytes(buf);
-      const res = engine.runSequence([]);
-      status = res.status;
-      px = status.player_x;
-      py = status.player_y;
-      angle = Math.PI / 2;
-      img.data.set(res.pixels);
-      ctx.putImageData(img, 0, 0);
+      loadWad(buf, file.name);
     });
 
+    // Fixed 35 Hz DOOM tic accumulator inside smooth 60+ FPS rAF loop
+    const TIC_MS = 1000 / 35;
     let lastTs = performance.now();
-    function frame(now) {
-      const dt = Math.min((now - lastTs) / 1000, 0.05);
-      lastTs = now;
-      const turn = 2.2 * dt;
-      const speed = 180 * dt;
-      if (keys.has('ArrowLeft')) angle += turn;
-      if (keys.has('ArrowRight')) angle -= turn;
-      const fx = Math.cos(angle), fy = Math.sin(angle);
-      const rx = fy, ry = -fx;
-      if (keys.has('KeyW') || keys.has('ArrowUp')) { px += fx * speed; py += fy * speed; }
-      if (keys.has('KeyS') || keys.has('ArrowDown')) { px -= fx * speed; py -= fy * speed; }
-      if (keys.has('KeyA')) { px -= rx * speed; py -= ry * speed; }
-      if (keys.has('KeyD')) { px += rx * speed; py += ry * speed; }
+    let accumMs = 0;
+    let fpsFrames = 0;
+    let fpsStamp = lastTs;
+    let smoothFps = 60;
+    let lastStepMs = 0;
 
-      const pix = engine.renderPose(px, py, angle);
-      img.data.set(pix);
-      ctx.putImageData(img, 0, 0);
-      const fps = dt > 0 ? Math.round(1 / dt) : 60;
-      hud.textContent = `${status.map_name} · ${status.linedefs} linedefs · ${status.sectors} sectors · pos (${Math.round(px)}, ${Math.round(py)}) · ${fps} FPS`;
+    function buildInputMask() {
+      let mask = queuedBits;
+      queuedBits = 0;
+      for (const code of keys) {
+        mask |= codeToBit(code);
+      }
+      if (mouseDown) mask |= INPUT.FIRE;
+      return mask >>> 0;
+    }
+
+    function frame(now) {
+      const dt = Math.min(now - lastTs, 100);
+      lastTs = now;
+      accumMs += dt;
+
+      fpsFrames++;
+      if (now - fpsStamp >= 400) {
+        smoothFps = Math.round((fpsFrames * 1000) / (now - fpsStamp));
+        fpsFrames = 0;
+        fpsStamp = now;
+      }
+
+      let steps = 0;
+      let latest = null;
+      while (accumMs >= TIC_MS && steps < 3) {
+        const mask = buildInputMask();
+        const turnMrad = Math.max(-1500, Math.min(1500, Math.round(-pendingMouseX * MOUSE_SENS_MRAD_PER_PX)));
+        pendingMouseX = 0;
+
+        const t0 = performance.now();
+        latest = engine.step(mask, turnMrad);
+        lastStepMs = performance.now() - t0;
+
+        accumMs -= TIC_MS;
+        steps++;
+      }
+      if (accumMs > TIC_MS * 3) accumMs = 0;
+
+      if (latest) {
+        drawFrame(latest, smoothFps, lastStepMs);
+      } else if (lastStatus) {
+        updateHud(lastStatus, smoothFps, lastStepMs);
+      }
+
       requestAnimationFrame(frame);
     }
+
     requestAnimationFrame(frame);
   </script>
 </body>

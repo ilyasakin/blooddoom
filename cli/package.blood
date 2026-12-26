@@ -2,7 +2,7 @@ Package {
     name: "blooddoom.cli"
     version: "0.1.0"
     entry: "blooddoom.cli.main"
-    caps: [.Stdio, .Env, .Fs]
+    caps: [.Stdio, .Env, .Fs, .Tty, .Clock, .Process]
     deps: [
         Dep { name: "blooddoom", caps: [] }
     ]
