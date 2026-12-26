@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://blooddoom.ilyasakin.dev">
+  <a href="https://ilyasakin.dev/blooddoom/">
     <img src="docs/assets/blooddoom-banner.png" alt="blooddoom — Pure Blood DOOM Engine" width="100%" />
   </a>
 </p>
@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://blooddoom.ilyasakin.dev"><strong>▶ Play Live in Browser (https://blooddoom.ilyasakin.dev)</strong></a>
+  <a href="https://ilyasakin.dev/blooddoom/"><strong>▶ Play Live in Browser (https://ilyasakin.dev/blooddoom/)</strong></a>
 </p>
 
 ---
