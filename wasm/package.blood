@@ -1,0 +1,14 @@
+Package {
+    name: "blooddoom.wasm"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "blooddoom_run_seq"
+            "blooddoom_render_pose"
+        ]
+    }
+    deps: [
+        Dep { name: "blooddoom", caps: [] }
+    ]
+}

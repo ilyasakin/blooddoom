@@ -1,0 +1,5 @@
+.blood/
+dist/
+web/blooddoom.wasm
+*.ppm
+.DS_Store

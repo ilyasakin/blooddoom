@@ -1,0 +1,214 @@
+namespace blooddoom
+
+pub const INPUT_FORWARD: u32 = 1
+pub const INPUT_BACK: u32 = 2
+pub const INPUT_TURN_LEFT: u32 = 4
+pub const INPUT_TURN_RIGHT: u32 = 8
+pub const INPUT_STRAFE_LEFT: u32 = 16
+pub const INPUT_STRAFE_RIGHT: u32 = 32
+
+pub struct Player {
+    x: f64
+    y: f64
+    z: f64
+    angle: f64
+    health: i32
+    ammo: i32
+}
+
+pub struct Engine {
+    map: MapData
+    player: Player
+    fb: Framebuffer
+    ticks: u64
+}
+
+@derive(std.Json)
+pub struct EngineStatus {
+    map_name: str
+    lumps: u64
+    vertices: u64
+    linedefs: u64
+    sectors: u64
+    things: u64
+    ticks: u64
+    player_x: i64
+    player_y: i64
+    frame_hash: u64
+}
+
+pub fn Engine.from_wad_bytes(bytes: Vec<u8>) -> Engine fails { WadError } {
+    let wad = parse_wad(bytes)?
+    let .Some(map_idx) = wad.find_first_map() else {
+        fail WadError { message: "no playable map found in WAD" }
+    }
+    let map = wad.load_map(map_idx)?
+    let player = spawn_player(map)
+    let fb = Framebuffer.new()
+    render_frame(map, player.x, player.y, player.z, player.angle, mut fb)
+    Engine { map, player, fb, ticks: 0 }
+}
+
+pub fn Engine.from_demo() -> Engine fails { WadError } {
+    Engine.from_wad_bytes(build_demo_wad())?
+}
+
+priv fn spawn_player(map: MapData) -> Player {
+    for t in map.things {
+        if t.kind == 1 {
+            let rad = wrap_angle(t.angle_deg.to_f64() * PI / 180.0)
+            return Player {
+                x: t.x.to_f64()
+                y: t.y.to_f64()
+                z: 0.0
+                angle: rad
+                health: 100
+                ammo: 50
+            }
+        }
+    }
+    Player { x: 0.0, y: 0.0, z: 0.0, angle: 0.0, health: 100, ammo: 50 }
+}
+
+pub fn Engine.step(mut eng: Engine, input_mask: u32) -> () {
+    let turn_speed = 0.06
+    let move_speed = 6.0
+
+    if (input_mask & INPUT_TURN_LEFT) != 0 {
+        eng.player.angle = wrap_angle(eng.player.angle + turn_speed)
+    }
+    if (input_mask & INPUT_TURN_RIGHT) != 0 {
+        eng.player.angle = wrap_angle(eng.player.angle - turn_speed)
+    }
+
+    let fwd_x = det_cos(eng.player.angle)
+    let fwd_y = det_sin(eng.player.angle)
+    let right_x = fwd_y
+    let right_y = -fwd_x
+
+    let dx = 0.0
+    let dy = 0.0
+    if (input_mask & INPUT_FORWARD) != 0 { dx = dx + fwd_x * move_speed; dy = dy + fwd_y * move_speed }
+    if (input_mask & INPUT_BACK) != 0 { dx = dx - fwd_x * move_speed; dy = dy - fwd_y * move_speed }
+    if (input_mask & INPUT_STRAFE_LEFT) != 0 { dx = dx - right_x * move_speed; dy = dy - right_y * move_speed }
+    if (input_mask & INPUT_STRAFE_RIGHT) != 0 { dx = dx + right_x * move_speed; dy = dy + right_y * move_speed }
+
+    // Try axis-independent sliding collision against 1-sided walls
+    let nx = eng.player.x + dx
+    if !collides_solid(eng.map, nx, eng.player.y, 16.0) {
+        eng.player.x = nx
+    }
+    let ny = eng.player.y + dy
+    if !collides_solid(eng.map, eng.player.x, ny, 16.0) {
+        eng.player.y = ny
+    }
+
+    eng.ticks += 1
+    render_frame(eng.map, eng.player.x, eng.player.y, eng.player.z, eng.player.angle, mut eng.fb)
+}
+
+pub fn Engine.frame_hash(eng: Engine) -> u64 {
+    eng.fb.hash_fnv1a()
+}
+
+pub fn Engine.status(eng: Engine) -> EngineStatus {
+    EngineStatus {
+        map_name: eng.map.name.clone()
+        lumps: eng.map.lump_count
+        vertices: eng.map.vertices.len()
+        linedefs: eng.map.linedefs.len()
+        sectors: eng.map.sectors.len()
+        things: eng.map.things.len()
+        ticks: eng.ticks
+        player_x: eng.player.x.to_i64()
+        player_y: eng.player.y.to_i64()
+        frame_hash: eng.frame_hash()
+    }
+}
+
+pub fn Engine.status_json(eng: Engine) -> str {
+    std.json.encode(eng.status())
+}
+
+pub fn Engine.to_ppm(eng: Engine) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(SCREEN_W * SCREEN_H * 3 + 32)
+    out.push_str("P6\n320 200\n255\n")
+    for i in 0..(SCREEN_W * SCREEN_H) {
+        let p = i * 4
+        out.push_byte(eng.fb.rgba[p])
+        out.push_byte(eng.fb.rgba[p + 1])
+        out.push_byte(eng.fb.rgba[p + 2])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Renders a downsampled 80x25 UTF-8 truecolor half-block frame for terminals.
+pub fn Engine.to_ansi_halfblock(eng: Engine) -> str {
+    let cols: u64 = 80
+    let rows: u64 = 25
+    let out = std.bytes.Bytes.with_capacity(cols * rows * 28)
+    for r in 0..rows {
+        let y_top = (r * 2) * SCREEN_H / (rows * 2)
+        let y_bot = (r * 2 + 1) * SCREEN_H / (rows * 2)
+        for c in 0..cols {
+            let x = c * SCREEN_W / cols
+            let pt = (y_top * SCREEN_W + x) * 4
+            let pb = (y_bot * SCREEN_W + x) * 4
+            out.push_str("\x1b[38;2;")
+            out.push_u64(eng.fb.rgba[pt].to_u64())
+            out.push_byte(';')
+            out.push_u64(eng.fb.rgba[pt + 1].to_u64())
+            out.push_byte(';')
+            out.push_u64(eng.fb.rgba[pt + 2].to_u64())
+            out.push_str(";48;2;")
+            out.push_u64(eng.fb.rgba[pb].to_u64())
+            out.push_byte(';')
+            out.push_u64(eng.fb.rgba[pb + 1].to_u64())
+            out.push_byte(';')
+            out.push_u64(eng.fb.rgba[pb + 2].to_u64())
+            out.push_str("m▀")
+        }
+        out.push_str("\x1b[0m\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn collides_solid(map: MapData, x: f64, y: f64, radius: f64) -> bool {
+    let r2 = radius * radius
+    for ld in map.linedefs {
+        let is_two_sided = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
+        if is_two_sided {
+            continue
+        }
+        let v1_idx = ld.v1.to_u64()
+        let v2_idx = ld.v2.to_u64()
+        if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
+            continue
+        }
+        let x1 = map.vertices[v1_idx].x.to_f64()
+        let y1 = map.vertices[v1_idx].y.to_f64()
+        let x2 = map.vertices[v2_idx].x.to_f64()
+        let y2 = map.vertices[v2_idx].y.to_f64()
+        if dist_sq_point_segment(x, y, x1, y1, x2, y2) < r2 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dist_sq_point_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let len_sq = dx * dx + dy * dy
+    if len_sq < 0.000001 {
+        let ex = px - x1
+        let ey = py - y1
+        return ex * ex + ey * ey
+    }
+    let t = clamp_f64(((px - x1) * dx + (py - y1) * dy) / len_sq, 0.0, 1.0)
+    let cx = x1 + t * dx
+    let cy = y1 + t * dy
+    let ex = px - cx
+    let ey = py - cy
+    ex * ex + ey * ey
+}

@@ -1,0 +1,185 @@
+namespace blooddoom
+
+pub const SCREEN_W: u64 = 320
+pub const SCREEN_H: u64 = 200
+pub const VIEW_H: u64 = 168
+pub const FB_BYTES: u64 = 256000 // 320 * 200 * 4 RGBA
+
+pub struct Framebuffer {
+    rgba: Vec<u8>
+}
+
+pub fn Framebuffer.new() -> Framebuffer {
+    Framebuffer { rgba: Vec.filled<u8>(FB_BYTES, 0) }
+}
+
+pub fn Framebuffer.set_pixel(mut fb: Framebuffer, x: u64, y: u64, r: u8, g: u8, b: u8) -> () {
+    if x >= SCREEN_W || y >= SCREEN_H {
+        return
+    }
+    let idx = (y * SCREEN_W + x) * 4
+    fb.rgba[idx] = r
+    fb.rgba[idx + 1] = g
+    fb.rgba[idx + 2] = b
+    fb.rgba[idx + 3] = 255
+}
+
+pub fn Framebuffer.hash_fnv1a(fb: Framebuffer) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..fb.rgba.len() {
+        h = fnv1a_update(h, fb.rgba[i])
+    }
+    h
+}
+
+pub fn render_frame(map: MapData, px: f64, py: f64, pz: f64, angle: f64, mut fb: Framebuffer) -> () {
+    let fov = 1.0471975511965976 // 60 deg
+    let half_fov = fov * 0.5
+    let proj_scale = (SCREEN_W.to_f64() * 0.5) / (det_sin(half_fov) / det_cos(half_fov))
+    let horizon = VIEW_H.to_f64() * 0.5
+
+    // Render each vertical column against DOOM map linedefs
+    for col in 0..SCREEN_W {
+        let cam_x = ((col.to_f64() + 0.5) / SCREEN_W.to_f64()) * 2.0 - 1.0
+        let ray_offset = cam_x * half_fov
+        let ray_angle = angle + ray_offset
+        let rdx = det_cos(ray_angle)
+        let rdy = det_sin(ray_angle)
+        let cos_corr = det_cos(ray_offset)
+
+        // Clear column: sky/ceiling gradient above horizon, floor gradient below
+        for y in 0..VIEW_H {
+            if y < VIEW_H / 2 {
+                let t = y.to_f64() / horizon
+                let c = clamp_u8_i64((28.0 + t * 22.0).to_i64())
+                fb.set_pixel(col, y, c, (c / 2) + 8, c + 14)
+            } else {
+                let t = (y.to_f64() - horizon) / horizon
+                let c = clamp_u8_i64((24.0 + t * 56.0).to_i64())
+                fb.set_pixel(col, y, c + 8, c, c)
+            }
+        }
+
+        // Find nearest solid wall hit (and nearest 2-sided step portal in front of it)
+        let best_dist: f64 = 1000000.0
+        let hit_tex_hash: u64 = 0
+        let hit_light: f64 = 180.0
+        let hit_floor: f64 = 0.0
+        let hit_ceil: f64 = 128.0
+        let hit_u: f64 = 0.0
+        let found = false
+
+        for ld in map.linedefs {
+            let v1_idx = ld.v1.to_u64()
+            let v2_idx = ld.v2.to_u64()
+            if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
+                continue
+            }
+            let x1 = map.vertices[v1_idx].x.to_f64()
+            let y1 = map.vertices[v1_idx].y.to_f64()
+            let x2 = map.vertices[v2_idx].x.to_f64()
+            let y2 = map.vertices[v2_idx].y.to_f64()
+
+            let sx = x2 - x1
+            let sy = y2 - y1
+            let denom = rdx * sy - rdy * sx
+            if abs_f64(denom) < 0.000001 {
+                continue
+            }
+            let qpx = x1 - px
+            let qpy = y1 - py
+            let t = (qpx * sy - qpy * sx) / denom
+            let u = (qpx * rdy - qpy * rdx) / denom
+            if t <= 1.0 || u < 0.0 || u > 1.0 {
+                continue
+            }
+            let perp = t * cos_corr
+            if perp <= 1.0 {
+                continue
+            }
+
+            let is_two_sided = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
+            if !is_two_sided {
+                if perp < best_dist {
+                    best_dist = perp
+                    found = true
+                    hit_u = u * det_sqrt(sx * sx + sy * sy)
+                    if ld.right_sidedef.to_u64() < map.sidedefs.len() {
+                        let sd = map.sidedefs[ld.right_sidedef.to_u64()]
+                        hit_tex_hash = hash_str(sd.middle_tex)
+                        let sec_idx = sd.sector.to_u64()
+                        if sec_idx < map.sectors.len() {
+                            hit_floor = map.sectors[sec_idx].floor_height.to_f64()
+                            hit_ceil = map.sectors[sec_idx].ceiling_height.to_f64()
+                            hit_light = map.sectors[sec_idx].light_level.to_f64()
+                        }
+                    }
+                }
+            }
+        }
+
+        if found {
+            let eye_z = pz + 41.0
+            let y_top_f = horizon - ((hit_ceil - eye_z) * proj_scale / best_dist)
+            let y_bot_f = horizon - ((hit_floor - eye_z) * proj_scale / best_dist)
+            let y0 = if y_top_f < 0.0 { 0 } else if y_top_f >= VIEW_H.to_f64() { VIEW_H } else { y_top_f.to_u64() }
+            let y1 = if y_bot_f < 0.0 { 0 } else if y_bot_f > VIEW_H.to_f64() { VIEW_H } else { y_bot_f.to_u64() }
+
+            let (base_r, base_g, base_b) = wall_color_from_hash(hit_tex_hash)
+            let fog = clamp_f64(1.0 - best_dist / 900.0, 0.14, 1.0)
+            let light = clamp_f64(hit_light / 255.0, 0.2, 1.0) * fog
+            let u_tile = (hit_u.to_i64() / 16) % 2
+
+            for y in y0..y1 {
+                let v_frac = if y_bot_f > y_top_f { (y.to_f64() - y_top_f) / (y_bot_f - y_top_f) } else { 0.0 }
+                let v_tile = ((v_frac * 8.0).to_i64()) % 2
+                let brick = if (u_tile + v_tile) % 2 == 0 { 1.0 } else { 0.86 }
+                let shade = light * brick
+                let r = clamp_u8_i64((base_r.to_f64() * shade).to_i64())
+                let g = clamp_u8_i64((base_g.to_f64() * shade).to_i64())
+                let b = clamp_u8_i64((base_b.to_f64() * shade).to_i64())
+                fb.set_pixel(col, y, r, g, b)
+            }
+        }
+    }
+
+    // Classic Doom-style status bar (y = 168..200)
+    for y in VIEW_H..SCREEN_H {
+        for x in 0..SCREEN_W {
+            let border = y == VIEW_H || y == SCREEN_H - 1 || x == 0 || x == SCREEN_W - 1
+            if border {
+                fb.set_pixel(x, y, 120, 26, 26)
+            } else {
+                let grain = ((x * 7 + y * 13) % 16).to_u8()
+                fb.set_pixel(x, y, 48 + grain, 44 + grain, 44 + grain)
+            }
+        }
+    }
+
+    // Center crosshair
+    let cx = SCREEN_W / 2
+    let cy = VIEW_H / 2
+    for d in 0..4 {
+        fb.set_pixel(cx + d, cy, 240, 60, 60)
+        fb.set_pixel(cx - d, cy, 240, 60, 60)
+        fb.set_pixel(cx, cy + d, 240, 60, 60)
+        fb.set_pixel(cx, cy - d, 240, 60, 60)
+    }
+}
+
+priv fn hash_str(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() {
+        h = fnv1a_update(h, s.byte(i))
+    }
+    h
+}
+
+priv fn wall_color_from_hash(h: u64) -> (u8, u8, u8) {
+    let bucket = h % 5
+    if bucket == 0 { return (178, 138, 104) } // STARTAN tan
+    if bucket == 1 { return (170, 48, 48) }   // REDWALL crimson
+    if bucket == 2 { return (92, 122, 148) }  // COMPTALL steel blue
+    if bucket == 3 { return (132, 132, 124) } // STONE gray
+    (150, 96, 68)                             // BRICK rust
+}

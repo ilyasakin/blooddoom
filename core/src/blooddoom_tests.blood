@@ -1,0 +1,37 @@
+namespace blooddoom
+
+test "demo wad parses and renders deterministically" {
+    let e1 = Engine.from_demo()?
+    let e2 = Engine.from_demo()?
+    assert e1.map.name == "E1M1"
+    assert e1.map.vertices.len() == 12
+    assert e1.map.linedefs.len() == 13
+    assert e1.map.sectors.len() == 2
+    assert e1.frame_hash() == e2.frame_hash()
+    assert e1.frame_hash() != 0
+}
+
+test "player movement updates position and framebuffer" {
+    let eng = Engine.from_demo()?
+    let h0 = eng.frame_hash()
+    let y0 = eng.player.y
+    eng.step(INPUT_FORWARD)
+    eng.step(INPUT_FORWARD)
+    assert eng.player.y > y0
+    assert eng.frame_hash() != h0
+}
+
+test "collision blocks walking through solid walls" {
+    let eng = Engine.from_demo()?
+    // Walk backward toward south wall at y = -256
+    for _ in 0..40 {
+        eng.step(INPUT_BACK)
+    }
+    assert eng.player.y > -256.0
+}
+
+test "ansi halfblock produces non-empty escape output" {
+    let eng = Engine.from_demo()?
+    let ansi = eng.to_ansi_halfblock()
+    assert ansi.len() > 1000
+}

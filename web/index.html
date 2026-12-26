@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>blooddoom — Pure Blood DOOM Engine (Wasm)</title>
+  <style>
+    body {
+      margin: 0; background: #0a090b; color: #e8e0dc;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      display: flex; flex-direction: column; align-items: center; padding: 20px; gap: 12px;
+    }
+    h1 { margin: 0; color: #e53935; letter-spacing: 0.08em; }
+    .meta { color: #9c8f88; font-size: 0.85rem; }
+    canvas {
+      width: 640px; height: 400px; image-rendering: pixelated;
+      border: 2px solid #5c1919; box-shadow: 0 0 36px rgba(229, 57, 53, 0.25);
+    }
+    .drop {
+      border: 1px dashed #5c1919; padding: 8px 16px; border-radius: 6px;
+      color: #c7b8b0; font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+  <h1>BLOODDOOM</h1>
+  <div class="meta" id="hud">Loading blooddoom.wasm...</div>
+  <canvas id="screen" width="320" height="200"></canvas>
+  <div class="drop" id="drop">
+    Controls: <b>W/S</b> Move · <b>A/D</b> Strafe · <b>←/→</b> Turn — Drop any <code>.wad</code> (e.g. <code>freedoom1.wad</code>) here!
+  </div>
+  <script type="module">
+    import { BloodDoomWasm, FB_W, FB_H } from './blooddoom.js';
+
+    const canvas = document.getElementById('screen');
+    const ctx = canvas.getContext('2d');
+    const hud = document.getElementById('hud');
+    const img = ctx.createImageData(FB_W, FB_H);
+    const engine = await BloodDoomWasm.load('./blooddoom.wasm');
+
+    let { status, pixels } = engine.runSequence([]);
+    img.data.set(pixels);
+    ctx.putImageData(img, 0, 0);
+
+    let px = status.player_x;
+    let py = status.player_y;
+    let angle = Math.PI / 2;
+    const keys = new Set();
+
+    window.addEventListener('keydown', (e) => keys.add(e.code));
+    window.addEventListener('keyup', (e) => keys.delete(e.code));
+
+    window.addEventListener('dragover', (e) => e.preventDefault());
+    window.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      const buf = new Uint8Array(await file.arrayBuffer());
+      engine.setWadBytes(buf);
+      const res = engine.runSequence([]);
+      status = res.status;
+      px = status.player_x;
+      py = status.player_y;
+      angle = Math.PI / 2;
+      img.data.set(res.pixels);
+      ctx.putImageData(img, 0, 0);
+    });
+
+    let lastTs = performance.now();
+    function frame(now) {
+      const dt = Math.min((now - lastTs) / 1000, 0.05);
+      lastTs = now;
+      const turn = 2.2 * dt;
+      const speed = 180 * dt;
+      if (keys.has('ArrowLeft')) angle += turn;
+      if (keys.has('ArrowRight')) angle -= turn;
+      const fx = Math.cos(angle), fy = Math.sin(angle);
+      const rx = fy, ry = -fx;
+      if (keys.has('KeyW') || keys.has('ArrowUp')) { px += fx * speed; py += fy * speed; }
+      if (keys.has('KeyS') || keys.has('ArrowDown')) { px -= fx * speed; py -= fy * speed; }
+      if (keys.has('KeyA')) { px -= rx * speed; py -= ry * speed; }
+      if (keys.has('KeyD')) { px += rx * speed; py += ry * speed; }
+
+      const pix = engine.renderPose(px, py, angle);
+      img.data.set(pix);
+      ctx.putImageData(img, 0, 0);
+      const fps = dt > 0 ? Math.round(1 / dt) : 60;
+      hud.textContent = `${status.map_name} · ${status.linedefs} linedefs · ${status.sectors} sectors · pos (${Math.round(px)}, ${Math.round(py)}) · ${fps} FPS`;
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  </script>
+</body>
+</html>

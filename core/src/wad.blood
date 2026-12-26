@@ -1,0 +1,522 @@
+namespace blooddoom
+
+pub struct WadError {
+    message: str
+}
+
+pub struct LumpEntry {
+    filepos: u32
+    size: u32
+    name: str
+}
+
+pub struct WadFile {
+    is_iwad: bool
+    bytes: Vec<u8>
+    lumps: Vec<LumpEntry>
+}
+
+@derive(Copy)
+pub struct Vertex {
+    x: i16
+    y: i16
+}
+
+@derive(Copy)
+pub struct Linedef {
+    v1: u16
+    v2: u16
+    flags: u16
+    special: u16
+    tag: u16
+    right_sidedef: u16
+    left_sidedef: u16
+}
+
+pub struct Sidedef {
+    x_offset: i16
+    y_offset: i16
+    upper_tex: str
+    lower_tex: str
+    middle_tex: str
+    sector: u16
+}
+
+pub struct Sector {
+    floor_height: i16
+    ceiling_height: i16
+    floor_tex: str
+    ceiling_tex: str
+    light_level: i16
+    special: i16
+    tag: i16
+}
+
+@derive(Copy)
+pub struct Thing {
+    x: i16
+    y: i16
+    angle_deg: i16
+    kind: u16
+    flags: u16
+}
+
+@derive(Copy)
+pub struct Seg {
+    v1: u16
+    v2: u16
+    angle: i16
+    linedef: u16
+    direction: i16
+    offset: i16
+}
+
+@derive(Copy)
+pub struct Subsector {
+    seg_count: u16
+    first_seg: u16
+}
+
+@derive(Copy)
+pub struct Rgb {
+    r: u8
+    g: u8
+    b: u8
+}
+
+pub struct MapData {
+    name: str
+    vertices: Vec<Vertex>
+    linedefs: Vec<Linedef>
+    sidedefs: Vec<Sidedef>
+    sectors: Vec<Sector>
+    things: Vec<Thing>
+    segs: Vec<Seg>
+    ssectors: Vec<Subsector>
+    palette: Vec<Rgb>
+    lump_count: u64
+}
+
+pub fn parse_wad(bytes: Vec<u8>) -> WadFile fails { WadError } {
+    if bytes.len() < 12 {
+        fail WadError { message: "WAD too small (< 12 bytes)" }
+    }
+    let m0 = bytes[0]
+    let m1 = bytes[1]
+    let m2 = bytes[2]
+    let m3 = bytes[3]
+    let is_iwad = m0 == 'I' && m1 == 'W' && m2 == 'A' && m3 == 'D'
+    let is_pwad = m0 == 'P' && m1 == 'W' && m2 == 'A' && m3 == 'D'
+    if !is_iwad && !is_pwad {
+        fail WadError { message: "bad WAD magic (expected IWAD or PWAD)" }
+    }
+    let num_lumps = read_u32_le(bytes, 4).to_u64()
+    let dir_offset = read_u32_le(bytes, 8).to_u64()
+    if dir_offset + num_lumps * 16 > bytes.len() {
+        fail WadError { message: "WAD directory extends past EOF" }
+    }
+    let lumps: Vec<LumpEntry> = []
+    for i in 0..num_lumps {
+        let base = dir_offset + i * 16
+        let filepos = read_u32_le(bytes, base)
+        let size = read_u32_le(bytes, base + 4)
+        let name = read_lump_name(bytes, base + 8)
+        if filepos.to_u64() + size.to_u64() > bytes.len() {
+            fail WadError { message: "WAD lump '$name' extends past EOF" }
+        }
+        lumps.push(LumpEntry { filepos, size, name })
+    }
+    WadFile { is_iwad, bytes: bytes.clone(), lumps }
+}
+
+pub fn WadFile.find_lump(w: WadFile, name: str) -> Option<u64> {
+    for i in 0..w.lumps.len() {
+        if w.lumps[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn WadFile.find_first_map(w: WadFile) -> Option<u64> {
+    // Prefer E1M1 or MAP01, otherwise first marker followed by THINGS + LINEDEFS
+    if w.find_lump("E1M1") is .Some(idx) { return .Some(idx) }
+    if w.find_lump("MAP01") is .Some(idx) { return .Some(idx) }
+    for i in 0..w.lumps.len() {
+        if i + 2 < w.lumps.len() && w.lumps[i + 1].name == "THINGS" && w.lumps[i + 2].name == "LINEDEFS" {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn WadFile.load_map(w: WadFile, map_idx: u64) -> MapData fails { WadError } {
+    if map_idx >= w.lumps.len() {
+        fail WadError { message: "map lump index out of bounds" }
+    }
+    let map_name = w.lumps[map_idx].name.clone()
+    let things_idx = find_sublump(w, map_idx, "THINGS")?
+    let linedefs_idx = find_sublump(w, map_idx, "LINEDEFS")?
+    let sidedefs_idx = find_sublump(w, map_idx, "SIDEDEFS")?
+    let vertexes_idx = find_sublump(w, map_idx, "VERTEXES")?
+    let sectors_idx = find_sublump(w, map_idx, "SECTORS")?
+
+    let vertices = parse_vertices(w, vertexes_idx)
+    let linedefs = parse_linedefs(w, linedefs_idx)
+    let sidedefs = parse_sidedefs(w, sidedefs_idx)
+    let sectors = parse_sectors(w, sectors_idx)
+    let things = parse_things(w, things_idx)
+
+    let segs: Vec<Seg> = try {
+        let idx = find_sublump(w, map_idx, "SEGS")?
+        parse_segs(w, idx)
+    } catch {
+        WadError { .. } => []
+    }
+    let ssectors: Vec<Subsector> = try {
+        let idx = find_sublump(w, map_idx, "SSECTORS")?
+        parse_ssectors(w, idx)
+    } catch {
+        WadError { .. } => []
+    }
+    let palette = match w.find_lump("PLAYPAL") {
+        .Some(pidx) => parse_palette(w, pidx)
+        .None => default_palette()
+    }
+
+    MapData {
+        name: map_name
+        vertices
+        linedefs
+        sidedefs
+        sectors
+        things
+        segs
+        ssectors
+        palette
+        lump_count: w.lumps.len()
+    }
+}
+
+priv fn find_sublump(w: WadFile, map_idx: u64, target: str) -> u64 fails { WadError } {
+    let limit = if map_idx + 12 < w.lumps.len() { map_idx + 12 } else { w.lumps.len() }
+    for i in (map_idx + 1)..limit {
+        if w.lumps[i].name == target {
+            return i
+        }
+    }
+    fail WadError { message: "missing map lump '$target'" }
+}
+
+priv fn parse_vertices(w: WadFile, idx: u64) -> Vec<Vertex> {
+    let base = w.lumps[idx].filepos.to_u64()
+    let count = w.lumps[idx].size.to_u64() / 4
+    let out: Vec<Vertex> = []
+    for i in 0..count {
+        let p = base + i * 4
+        out.push(Vertex {
+            x: read_i16_le(w.bytes, p)
+            y: read_i16_le(w.bytes, p + 2)
+        })
+    }
+    out
+}
+
+priv fn parse_linedefs(w: WadFile, idx: u64) -> Vec<Linedef> {
+    let base = w.lumps[idx].filepos.to_u64()
+    let count = w.lumps[idx].size.to_u64() / 14
+    let out: Vec<Linedef> = []
+    for i in 0..count {
+        let p = base + i * 14
+        out.push(Linedef {
+            v1: read_u16_le(w.bytes, p)
+            v2: read_u16_le(w.bytes, p + 2)
+            flags: read_u16_le(w.bytes, p + 4)
+            special: read_u16_le(w.bytes, p + 6)
+            tag: read_u16_le(w.bytes, p + 8)
+            right_sidedef: read_u16_le(w.bytes, p + 10)
+            left_sidedef: read_u16_le(w.bytes, p + 12)
+        })
+    }
+    out
+}
+
+priv fn parse_sidedefs(w: WadFile, idx: u64) -> Vec<Sidedef> {
+    let base = w.lumps[idx].filepos.to_u64()
+    let count = w.lumps[idx].size.to_u64() / 30
+    let out: Vec<Sidedef> = []
+    for i in 0..count {
+        let p = base + i * 30
+        out.push(Sidedef {
+            x_offset: read_i16_le(w.bytes, p)
+            y_offset: read_i16_le(w.bytes, p + 2)
+            upper_tex: read_lump_name(w.bytes, p + 4)
+            lower_tex: read_lump_name(w.bytes, p + 12)
+            middle_tex: read_lump_name(w.bytes, p + 20)
+            sector: read_u16_le(w.bytes, p + 28)
+        })
+    }
+    out
+}
+
+priv fn parse_sectors(w: WadFile, idx: u64) -> Vec<Sector> {
+    let base = w.lumps[idx].filepos.to_u64()
+    let count = w.lumps[idx].size.to_u64() / 26
+    let out: Vec<Sector> = []
+    for i in 0..count {
+        let p = base + i * 26
+        out.push(Sector {
+            floor_height: read_i16_le(w.bytes, p)
+            ceiling_height: read_i16_le(w.bytes, p + 2)
+            floor_tex: read_lump_name(w.bytes, p + 4)
+            ceiling_tex: read_lump_name(w.bytes, p + 12)
+            light_level: read_i16_le(w.bytes, p + 20)
+            special: read_i16_le(w.bytes, p + 22)
+            tag: read_i16_le(w.bytes, p + 24)
+        })
+    }
+    out
+}
+
+priv fn parse_things(w: WadFile, idx: u64) -> Vec<Thing> {
+    let base = w.lumps[idx].filepos.to_u64()
+    let count = w.lumps[idx].size.to_u64() / 10
+    let out: Vec<Thing> = []
+    for i in 0..count {
+        let p = base + i * 10
+        out.push(Thing {
+            x: read_i16_le(w.bytes, p)
+            y: read_i16_le(w.bytes, p + 2)
+            angle_deg: read_i16_le(w.bytes, p + 4)
+            kind: read_u16_le(w.bytes, p + 6)
+            flags: read_u16_le(w.bytes, p + 8)
+        })
+    }
+    out
+}
+
+priv fn parse_segs(w: WadFile, idx: u64) -> Vec<Seg> {
+    let base = w.lumps[idx].filepos.to_u64()
+    let count = w.lumps[idx].size.to_u64() / 12
+    let out: Vec<Seg> = []
+    for i in 0..count {
+        let p = base + i * 12
+        out.push(Seg {
+            v1: read_u16_le(w.bytes, p)
+            v2: read_u16_le(w.bytes, p + 2)
+            angle: read_i16_le(w.bytes, p + 4)
+            linedef: read_u16_le(w.bytes, p + 6)
+            direction: read_i16_le(w.bytes, p + 8)
+            offset: read_i16_le(w.bytes, p + 10)
+        })
+    }
+    out
+}
+
+priv fn parse_ssectors(w: WadFile, idx: u64) -> Vec<Subsector> {
+    let base = w.lumps[idx].filepos.to_u64()
+    let count = w.lumps[idx].size.to_u64() / 4
+    let out: Vec<Subsector> = []
+    for i in 0..count {
+        let p = base + i * 4
+        out.push(Subsector {
+            seg_count: read_u16_le(w.bytes, p)
+            first_seg: read_u16_le(w.bytes, p + 2)
+        })
+    }
+    out
+}
+
+priv fn parse_palette(w: WadFile, idx: u64) -> Vec<Rgb> {
+    let base = w.lumps[idx].filepos.to_u64()
+    if w.lumps[idx].size < 768 {
+        return default_palette()
+    }
+    let out: Vec<Rgb> = []
+    for i in 0..256 {
+        let p = base + i * 3
+        out.push(Rgb { r: w.bytes[p], g: w.bytes[p + 1], b: w.bytes[p + 2] })
+    }
+    out
+}
+
+priv fn default_palette() -> Vec<Rgb> {
+    let out: Vec<Rgb> = []
+    for i in 0..256 {
+        let v = i.to_u8()
+        out.push(Rgb { r: v, g: v, b: v })
+    }
+    out
+}
+
+priv fn read_u16_le(b: Vec<u8>, off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+priv fn read_i16_le(b: Vec<u8>, off: u64) -> i16 {
+    u16_to_i16(read_u16_le(b, off))
+}
+
+priv fn read_u32_le(b: Vec<u8>, off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1].to_u32() << 8) | (b[off + 2].to_u32() << 16) | (b[off + 3].to_u32() << 24)
+}
+
+priv fn read_lump_name(b: Vec<u8>, off: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..8 {
+        let ch = b[off + i]
+        if ch == 0 {
+            break
+        }
+        // Uppercase ASCII for canonical DOOM lump names
+        let upper = if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch }
+        out.push_byte(upper)
+    }
+    out.to_str() ?? ""
+}
+
+/// Builds a valid, self-contained binary IWAD (E1M1 Hangar-inspired arena with
+/// two connected rooms, a raised alcove, and Player 1 start) so tests and the
+/// browser demo run immediately without external copyrighted assets.
+pub fn build_demo_wad() -> Vec<u8> {
+    let things = std.bytes.Bytes.new()
+    // Player 1 start at (0, -160) facing North (90 deg), type=1
+    push_i16(mut things, 0)
+    push_i16(mut things, -160)
+    push_i16(mut things, 90)
+    push_u16(mut things, 1)
+    push_u16(mut things, 7)
+
+    // 8 vertices forming main hall (-256..256, -256..128) + elevated north chamber (-128..128, 128..384)
+    let verts = std.bytes.Bytes.new()
+    push_vert(mut verts, -256, -256) // 0
+    push_vert(mut verts, 256, -256)  // 1
+    push_vert(mut verts, 256, 128)   // 2
+    push_vert(mut verts, 128, 128)   // 3
+    push_vert(mut verts, 128, 384)   // 4
+    push_vert(mut verts, -128, 384)  // 5
+    push_vert(mut verts, -128, 128)  // 6
+    push_vert(mut verts, -256, 128)  // 7
+    // Central pillar in main hall
+    push_vert(mut verts, -48, -32)   // 8
+    push_vert(mut verts, 48, -32)    // 9
+    push_vert(mut verts, 48, 32)     // 10
+    push_vert(mut verts, -48, 32)    // 11
+
+    let sectors = std.bytes.Bytes.new()
+    // Sector 0: main hall (floor 0, ceil 128, light 210)
+    push_sector(mut sectors, 0, 128, "FLOOR4_8", "CEIL3_5", 210)
+    // Sector 1: raised north chamber (floor 24, ceil 160, light 160)
+    push_sector(mut sectors, 24, 160, "FLOOR7_1", "F_SKY1", 160)
+
+    let sidedefs = std.bytes.Bytes.new()
+    // 0: main hall outer brick wall (sector 0)
+    push_sidedef(mut sidedefs, "-", "-", "STARTAN3", 0)
+    // 1: central tech pillar (sector 0)
+    push_sidedef(mut sidedefs, "-", "-", "COMPTALL", 0)
+    // 2: north chamber inner wall (sector 1)
+    push_sidedef(mut sidedefs, "-", "-", "REDWALL", 1)
+    // 3: portal front (sector 0 side)
+    push_sidedef(mut sidedefs, "STEPTOP", "STEP2", "-", 0)
+    // 4: portal back (sector 1 side)
+    push_sidedef(mut sidedefs, "STEPTOP", "STEP2", "-", 1)
+
+    let linedefs = std.bytes.Bytes.new()
+    // Outer main hall walls
+    push_linedef(mut linedefs, 0, 1, 1, 0, 65535)
+    push_linedef(mut linedefs, 1, 2, 1, 0, 65535)
+    push_linedef(mut linedefs, 2, 3, 1, 0, 65535)
+    push_linedef(mut linedefs, 6, 7, 1, 0, 65535)
+    push_linedef(mut linedefs, 7, 0, 1, 0, 65535)
+    // Two-sided portal between main hall (sec 0) and raised north chamber (sec 1)
+    push_linedef(mut linedefs, 3, 6, 4, 3, 4)
+    // North chamber walls
+    push_linedef(mut linedefs, 3, 4, 1, 2, 65535)
+    push_linedef(mut linedefs, 4, 5, 1, 2, 65535)
+    push_linedef(mut linedefs, 5, 6, 1, 2, 65535)
+    // Central pillar
+    push_linedef(mut linedefs, 8, 9, 1, 1, 65535)
+    push_linedef(mut linedefs, 9, 10, 1, 1, 65535)
+    push_linedef(mut linedefs, 10, 11, 1, 1, 65535)
+    push_linedef(mut linedefs, 11, 8, 1, 1, 65535)
+
+    // Assemble IWAD binary
+    let wad = std.bytes.Bytes.new()
+    wad.push_str("IWAD")
+    let num_lumps: u32 = 6
+    let l_things = std.bytes.Bytes.into_vec(move things)
+    let l_linedefs = std.bytes.Bytes.into_vec(move linedefs)
+    let l_sidedefs = std.bytes.Bytes.into_vec(move sidedefs)
+    let l_verts = std.bytes.Bytes.into_vec(move verts)
+    let l_sectors = std.bytes.Bytes.into_vec(move sectors)
+
+    let off0: u32 = 12
+    let off1: u32 = off0 + l_things.len().to_u32()
+    let off2: u32 = off1 + l_linedefs.len().to_u32()
+    let off3: u32 = off2 + l_sidedefs.len().to_u32()
+    let off4: u32 = off3 + l_verts.len().to_u32()
+    let dir_off: u32 = off4 + l_sectors.len().to_u32()
+
+    wad.push_u32_le(num_lumps)
+    wad.push_u32_le(dir_off)
+    wad.push_bytes(l_things)
+    wad.push_bytes(l_linedefs)
+    wad.push_bytes(l_sidedefs)
+    wad.push_bytes(l_verts)
+    wad.push_bytes(l_sectors)
+
+    push_dir_entry(mut wad, off0, 0, "E1M1")
+    push_dir_entry(mut wad, off0, l_things.len().to_u32(), "THINGS")
+    push_dir_entry(mut wad, off1, l_linedefs.len().to_u32(), "LINEDEFS")
+    push_dir_entry(mut wad, off2, l_sidedefs.len().to_u32(), "SIDEDEFS")
+    push_dir_entry(mut wad, off3, l_verts.len().to_u32(), "VERTEXES")
+    push_dir_entry(mut wad, off4, l_sectors.len().to_u32(), "SECTORS")
+
+    std.bytes.Bytes.into_vec(move wad)
+}
+
+priv fn push_u16(mut b: std.bytes.Bytes, v: u16) -> () { b.push_u16_le(v) }
+@overflow(wrap)
+priv fn push_i16(mut b: std.bytes.Bytes, v: i16) -> () { b.push_u16_le(v.to_u16()) }
+priv fn push_vert(mut b: std.bytes.Bytes, x: i16, y: i16) -> () { push_i16(mut b, x); push_i16(mut b, y) }
+
+priv fn push_name8(mut b: std.bytes.Bytes, s: str) -> () {
+    for i in 0..8 {
+        if i < s.len() { b.push_byte(s.byte(i)) } else { b.push_byte(0) }
+    }
+}
+
+priv fn push_sector(mut b: std.bytes.Bytes, floor: i16, ceil: i16, ftex: str, ctex: str, light: i16) -> () {
+    push_i16(mut b, floor)
+    push_i16(mut b, ceil)
+    push_name8(mut b, ftex)
+    push_name8(mut b, ctex)
+    push_i16(mut b, light)
+    push_i16(mut b, 0)
+    push_i16(mut b, 0)
+}
+
+priv fn push_sidedef(mut b: std.bytes.Bytes, up: str, lo: str, mid: str, sec: u16) -> () {
+    push_i16(mut b, 0)
+    push_i16(mut b, 0)
+    push_name8(mut b, up)
+    push_name8(mut b, lo)
+    push_name8(mut b, mid)
+    push_u16(mut b, sec)
+}
+
+priv fn push_linedef(mut b: std.bytes.Bytes, v1: u16, v2: u16, flags: u16, right: u16, left: u16) -> () {
+    push_u16(mut b, v1)
+    push_u16(mut b, v2)
+    push_u16(mut b, flags)
+    push_u16(mut b, 0)
+    push_u16(mut b, 0)
+    push_u16(mut b, right)
+    push_u16(mut b, left)
+}
+
+priv fn push_dir_entry(mut b: std.bytes.Bytes, off: u32, sz: u32, name: str) -> () {
+    b.push_u32_le(off)
+    b.push_u32_le(sz)
+    push_name8(mut b, name)
+}

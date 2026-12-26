@@ -1,0 +1,76 @@
+namespace blooddoom.wasm
+
+/// Runs `inputs` (1 byte per tick, bitmask of INPUT_*) on either `wad` bytes
+/// (when non-empty) or the built-in demo IWAD (when empty).
+/// Writes 320x200 RGBA pixels into `out_rgba` (must be >= 256000 bytes) and
+/// JSON EngineStatus into `out_status`. Returns status JSON length, or <0 on error.
+@export("blooddoom_run_seq")
+pub fn blooddoom_run_seq(wad: [u8], inputs: [u8], mut out_rgba: [u8], mut out_status: [u8]) -> i64 {
+    let eng = if wad.len() == 0 {
+        try {
+            blooddoom.Engine.from_demo()?
+        } catch {
+            blooddoom.WadError { .. } => return -1
+        }
+    } else {
+        let wvec = Vec.with_capacity<u8>(wad.len())
+        for i in 0..wad.len() {
+            wvec.push(wad[i])
+        }
+        try {
+            blooddoom.Engine.from_wad_bytes(wvec)?
+        } catch {
+            blooddoom.WadError { .. } => return -2
+        }
+    }
+    for i in 0..inputs.len() {
+        eng.step(inputs[i].to_u32())
+    }
+    if out_rgba.len() >= blooddoom.FB_BYTES {
+        for i in 0..blooddoom.FB_BYTES {
+            out_rgba[i] = eng.fb.rgba[i]
+        }
+    }
+    let status = eng.status_json()
+    let n = status.len()
+    if n > out_status.len() {
+        return -(n.to_i64())
+    }
+    for i in 0..n {
+        out_status[i] = status.byte(i)
+    }
+    n.to_i64()
+}
+
+/// Renders a single frame directly at player pose `(px, py, angle)` for smooth
+/// 60 FPS interactive browser rendering without replaying tick history.
+@export("blooddoom_render_pose")
+pub fn blooddoom_render_pose(wad: [u8], px: f64, py: f64, angle: f64, mut out_rgba: [u8]) -> i64 {
+    let eng = if wad.len() == 0 {
+        try {
+            blooddoom.Engine.from_demo()?
+        } catch {
+            blooddoom.WadError { .. } => return -1
+        }
+    } else {
+        let wvec = Vec.with_capacity<u8>(wad.len())
+        for i in 0..wad.len() {
+            wvec.push(wad[i])
+        }
+        try {
+            blooddoom.Engine.from_wad_bytes(wvec)?
+        } catch {
+            blooddoom.WadError { .. } => return -2
+        }
+    }
+    eng.player.x = px
+    eng.player.y = py
+    eng.player.angle = angle
+    blooddoom.render_frame(eng.map, px, py, 0.0, angle, mut eng.fb)
+    if out_rgba.len() >= blooddoom.FB_BYTES {
+        for i in 0..blooddoom.FB_BYTES {
+            out_rgba[i] = eng.fb.rgba[i]
+        }
+    }
+    0
+}
