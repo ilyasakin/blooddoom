@@ -1,0 +1,1047 @@
+namespace blooddoom
+
+// Mobj categories
+pub const CAT_MONSTER: u8 = 1
+pub const CAT_PICKUP: u8 = 2
+pub const CAT_BARREL: u8 = 3
+pub const CAT_DECOR: u8 = 4
+pub const CAT_PROJECTILE: u8 = 5
+
+// AI / Mobj state machine
+pub const AI_IDLE: u8 = 0
+pub const AI_CHASE: u8 = 1
+pub const AI_ATTACK: u8 = 2
+pub const AI_PAIN: u8 = 3
+pub const AI_DEAD: u8 = 4
+pub const AI_PROJECTILE: u8 = 5
+
+// Classic DOOM Thing type IDs
+pub const MT_ZOMBIEMAN: u16 = 3004
+pub const MT_SHOTGUNGUY: u16 = 9
+pub const MT_IMP: u16 = 3001
+pub const MT_DEMON: u16 = 3002
+pub const MT_SPECTRE: u16 = 58
+pub const MT_CACODEMON: u16 = 3005
+pub const MT_BARON: u16 = 3003
+pub const MT_BARREL: u16 = 2035
+pub const MT_FIREBALL: u16 = 9001
+
+// Pickups
+pub const MT_BLUE_KEY: u16 = 5
+pub const MT_YELLOW_KEY: u16 = 6
+pub const MT_RED_KEY: u16 = 13
+pub const MT_BLUE_SKULL: u16 = 40
+pub const MT_YELLOW_SKULL: u16 = 39
+pub const MT_RED_SKULL: u16 = 38
+pub const MT_STIMPACK: u16 = 2011
+pub const MT_MEDIKIT: u16 = 2012
+pub const MT_SOULSPHERE: u16 = 2013
+pub const MT_HEALTH_BONUS: u16 = 2014
+pub const MT_ARMOR_BONUS: u16 = 2015
+pub const MT_GREEN_ARMOR: u16 = 2018
+pub const MT_BLUE_ARMOR: u16 = 2019
+pub const MT_CLIP: u16 = 2007
+pub const MT_AMMO_BOX: u16 = 2048
+pub const MT_SHELLS: u16 = 2008
+pub const MT_SHELL_BOX: u16 = 2049
+pub const MT_BACKPACK: u16 = 8
+pub const MT_SHOTGUN: u16 = 2001
+pub const MT_CHAINGUN: u16 = 2002
+pub const MT_BERSERK: u16 = 2023
+pub const MT_RADSUIT: u16 = 2025
+pub const MT_COMPMAP: u16 = 2026
+pub const MT_LIGHTAMP: u16 = 2045
+
+pub struct Mobj {
+    kind: u16
+    category: u8
+    x: f64
+    y: f64
+    z: f64
+    vx: f64
+    vy: f64
+    vz: f64
+    angle: f64
+    radius: f64
+    height: f64
+    hp: i32
+    max_hp: i32
+    state: u8
+    state_timer: u32
+    attack_cd: u32
+    frame: u8
+    solid: bool
+    shootable: bool
+    active: bool
+    dropped: bool
+    owner_idx: i32
+    move_dir: f64
+    move_count: u32
+}
+
+pub fn spawn_mobjs(map: MapData, floors: Vec<f64>) -> (Vec<Mobj>, u32) {
+    let out: Vec<Mobj> = []
+    let total_monsters: u32 = 0
+    for t in map.things {
+        // Skip player starts, deathmatch starts, teleport markers
+        if t.kind == 1 || t.kind == 2 || t.kind == 3 || t.kind == 4 || t.kind == 11 || t.kind == 14 {
+            continue
+        }
+        // Skip multiplayer-only things (bit 4 = 16)
+        if (t.flags & 16) != 0 {
+            continue
+        }
+        // Standard single-player skill filter (Skill 3 = Hurt Me Plenty: bit 1 = 2;
+        // also allow flags with no skill bits set for custom/test WADs)
+        if (t.flags & 7) != 0 && (t.flags & 2) == 0 {
+            continue
+        }
+        let px = t.x.to_f64()
+        let py = t.y.to_f64()
+        let fl = if game_sector_at(map, px, py) is .Some(sidx) {
+            if sidx < floors.len() { floors[sidx] } else { 0.0 }
+        } else {
+            0.0
+        }
+        let ang = wrap_angle(t.angle_deg.to_f64() * PI / 180.0)
+        if make_mobj(t.kind, px, py, fl, ang, false) is .Some(m) {
+            if m.category == CAT_MONSTER {
+                total_monsters += 1
+            }
+            out.push(m)
+        }
+    }
+    (out, total_monsters)
+}
+
+pub fn make_mobj(kind: u16, x: f64, y: f64, z: f64, angle: f64, dropped: bool) -> Option<Mobj> {
+    // Monsters
+    if kind == MT_ZOMBIEMAN {
+        return .Some(new_monster(kind, x, y, z, angle, 20.0, 56.0, 20))
+    }
+    if kind == MT_SHOTGUNGUY {
+        return .Some(new_monster(kind, x, y, z, angle, 20.0, 56.0, 30))
+    }
+    if kind == MT_IMP {
+        return .Some(new_monster(kind, x, y, z, angle, 20.0, 56.0, 60))
+    }
+    if kind == MT_DEMON || kind == MT_SPECTRE {
+        return .Some(new_monster(kind, x, y, z, angle, 30.0, 56.0, 150))
+    }
+    if kind == MT_CACODEMON {
+        return .Some(new_monster(kind, x, y, z, angle, 31.0, 56.0, 400))
+    }
+    if kind == MT_BARON {
+        return .Some(new_monster(kind, x, y, z, angle, 24.0, 64.0, 1000))
+    }
+
+    // Explosive barrel
+    if kind == MT_BARREL {
+        return .Some(Mobj {
+            kind
+            category: CAT_BARREL
+            x
+            y
+            z
+            vx: 0.0
+            vy: 0.0
+            vz: 0.0
+            angle
+            radius: 10.0
+            height: 42.0
+            hp: 20
+            max_hp: 20
+            state: AI_IDLE
+            state_timer: 0
+            attack_cd: 0
+            frame: 0
+            solid: true
+            shootable: true
+            active: true
+            dropped: false
+            owner_idx: -1
+            move_dir: 0.0
+            move_count: 0
+        })
+    }
+
+    // Pickups
+    if is_pickup_kind(kind) {
+        return .Some(Mobj {
+            kind
+            category: CAT_PICKUP
+            x
+            y
+            z
+            vx: 0.0
+            vy: 0.0
+            vz: 0.0
+            angle
+            radius: 16.0
+            height: 24.0
+            hp: 0
+            max_hp: 0
+            state: AI_IDLE
+            state_timer: 0
+            attack_cd: 0
+            frame: 0
+            solid: false
+            shootable: false
+            active: true
+            dropped
+            owner_idx: -1
+            move_dir: 0.0
+            move_count: 0
+        })
+    }
+
+    // Static decorations (lamps, pillars, corpses, trees, torches)
+    if is_decor_kind(kind) {
+        let solid = is_solid_decor(kind)
+        return .Some(Mobj {
+            kind
+            category: CAT_DECOR
+            x
+            y
+            z
+            vx: 0.0
+            vy: 0.0
+            vz: 0.0
+            angle
+            radius: 16.0
+            height: 48.0
+            hp: 0
+            max_hp: 0
+            state: AI_IDLE
+            state_timer: 0
+            attack_cd: 0
+            frame: 0
+            solid
+            shootable: false
+            active: true
+            dropped: false
+            owner_idx: -1
+            move_dir: 0.0
+            move_count: 0
+        })
+    }
+
+    .None
+}
+
+priv fn new_monster(kind: u16, x: f64, y: f64, z: f64, angle: f64, radius: f64, height: f64, hp: i32) -> Mobj {
+    Mobj {
+        kind
+        category: CAT_MONSTER
+        x
+        y
+        z
+        vx: 0.0
+        vy: 0.0
+        vz: 0.0
+        angle
+        radius
+        height
+        hp
+        max_hp: hp
+        state: AI_IDLE
+        state_timer: 0
+        attack_cd: 20
+        frame: 0
+        solid: true
+        shootable: true
+        active: true
+        dropped: false
+        owner_idx: -1
+        move_dir: angle
+        move_count: 0
+    }
+}
+
+priv fn is_pickup_kind(kind: u16) -> bool {
+    kind == MT_BLUE_KEY || kind == MT_YELLOW_KEY || kind == MT_RED_KEY ||
+    kind == MT_BLUE_SKULL || kind == MT_YELLOW_SKULL || kind == MT_RED_SKULL ||
+    kind == MT_STIMPACK || kind == MT_MEDIKIT || kind == MT_SOULSPHERE ||
+    kind == MT_HEALTH_BONUS || kind == MT_ARMOR_BONUS ||
+    kind == MT_GREEN_ARMOR || kind == MT_BLUE_ARMOR ||
+    kind == MT_CLIP || kind == MT_AMMO_BOX || kind == MT_SHELLS || kind == MT_SHELL_BOX ||
+    kind == MT_BACKPACK || kind == MT_SHOTGUN || kind == MT_CHAINGUN ||
+    kind == MT_BERSERK || kind == MT_RADSUIT || kind == MT_COMPMAP || kind == MT_LIGHTAMP
+}
+
+priv fn is_decor_kind(kind: u16) -> bool {
+    kind == 2028 || kind == 85 || kind == 86 ||
+    kind == 48 || kind == 30 || kind == 31 || kind == 32 || kind == 33 ||
+    kind == 34 || kind == 35 || kind == 44 || kind == 45 || kind == 46 ||
+    kind == 55 || kind == 56 || kind == 57 ||
+    kind == 10 || kind == 12 || kind == 15 || kind == 18 || kind == 19 ||
+    kind == 20 || kind == 21 || kind == 24 || kind == 25 || kind == 26 ||
+    kind == 27 || kind == 28 || kind == 29 || kind == 43 || kind == 47 || kind == 54 ||
+    kind == 2003 || kind == 2004 || kind == 2005 || kind == 2006 ||
+    kind == 2010 || kind == 2046 || kind == 2047 || kind == 17
+}
+
+priv fn is_solid_decor(kind: u16) -> bool {
+    kind == 2028 || kind == 85 || kind == 86 ||
+    kind == 48 || kind == 30 || kind == 31 || kind == 32 || kind == 33 ||
+    kind == 35 || kind == 44 || kind == 45 || kind == 46 ||
+    kind == 55 || kind == 56 || kind == 57 ||
+    kind == 25 || kind == 26 || kind == 27 || kind == 28 || kind == 29 ||
+    kind == 43 || kind == 47 || kind == 54
+}
+
+pub fn try_pickup_item(mut player: Player, mut game: GameState, idx: u64) -> bool {
+    if idx >= game.mobjs.len() {
+        return false
+    }
+    let m = game.mobjs[idx]
+    if !m.active || m.category != CAT_PICKUP {
+        return false
+    }
+    let k = m.kind
+    let picked = false
+
+    if k == MT_BLUE_KEY || k == MT_BLUE_SKULL {
+        if (player.keys_mask & KEY_BLUE) == 0 {
+            player.keys_mask = player.keys_mask | KEY_BLUE
+            picked = true
+        }
+    } else if k == MT_YELLOW_KEY || k == MT_YELLOW_SKULL {
+        if (player.keys_mask & KEY_YELLOW) == 0 {
+            player.keys_mask = player.keys_mask | KEY_YELLOW
+            picked = true
+        }
+    } else if k == MT_RED_KEY || k == MT_RED_SKULL {
+        if (player.keys_mask & KEY_RED) == 0 {
+            player.keys_mask = player.keys_mask | KEY_RED
+            picked = true
+        }
+    } else if k == MT_STIMPACK {
+        if player.health < 100 {
+            player.health = if player.health + 10 > 100 { 100 } else { player.health + 10 }
+            picked = true
+        }
+    } else if k == MT_MEDIKIT {
+        if player.health < 100 {
+            player.health = if player.health + 25 > 100 { 100 } else { player.health + 25 }
+            picked = true
+        }
+    } else if k == MT_HEALTH_BONUS {
+        if player.health < 200 {
+            player.health += 1
+        }
+        picked = true
+    } else if k == MT_SOULSPHERE {
+        player.health = if player.health + 100 > 200 { 200 } else { player.health + 100 }
+        picked = true
+    } else if k == MT_ARMOR_BONUS {
+        if player.armor < 200 {
+            player.armor += 1
+            if player.armor_type == 0 {
+                player.armor_type = 1
+            }
+        }
+        picked = true
+    } else if k == MT_GREEN_ARMOR {
+        if player.armor < 100 {
+            player.armor = 100
+            player.armor_type = 1
+            picked = true
+        }
+    } else if k == MT_BLUE_ARMOR {
+        if player.armor < 200 {
+            player.armor = 200
+            player.armor_type = 2
+            picked = true
+        }
+    } else if k == MT_CLIP {
+        if player.bullets < 200 {
+            let amt = if m.dropped { 5 } else { 10 }
+            player.bullets = if player.bullets + amt > 200 { 200 } else { player.bullets + amt }
+            picked = true
+        }
+    } else if k == MT_AMMO_BOX {
+        if player.bullets < 200 {
+            player.bullets = if player.bullets + 50 > 200 { 200 } else { player.bullets + 50 }
+            picked = true
+        }
+    } else if k == MT_SHELLS {
+        if player.shells < 50 {
+            player.shells = if player.shells + 4 > 50 { 50 } else { player.shells + 4 }
+            picked = true
+        }
+    } else if k == MT_SHELL_BOX {
+        if player.shells < 50 {
+            player.shells = if player.shells + 20 > 50 { 50 } else { player.shells + 20 }
+            picked = true
+        }
+    } else if k == MT_BACKPACK {
+        player.bullets = if player.bullets + 10 > 200 { 200 } else { player.bullets + 10 }
+        player.shells = if player.shells + 4 > 50 { 50 } else { player.shells + 4 }
+        picked = true
+    } else if k == MT_SHOTGUN {
+        let had = (player.weapons_owned & (1 << 3)) != 0
+        let amt = if m.dropped { 4 } else { 8 }
+        if !had || player.shells < 50 {
+            player.weapons_owned = player.weapons_owned | (1 << 3)
+            player.shells = if player.shells + amt > 50 { 50 } else { player.shells + amt }
+            if !had {
+                game.weapon.pending = WEAPON_SHOTGUN
+            }
+            picked = true
+        }
+    } else if k == MT_CHAINGUN {
+        let had = (player.weapons_owned & (1 << 4)) != 0
+        if !had || player.bullets < 200 {
+            player.weapons_owned = player.weapons_owned | (1 << 4)
+            player.bullets = if player.bullets + 20 > 200 { 200 } else { player.bullets + 20 }
+            if !had {
+                game.weapon.pending = WEAPON_CHAINGUN
+            }
+            picked = true
+        }
+    } else if k == MT_BERSERK {
+        if player.health < 100 {
+            player.health = 100
+        }
+        picked = true
+    } else if k == MT_RADSUIT || k == MT_COMPMAP || k == MT_LIGHTAMP {
+        picked = true
+    }
+
+    if picked {
+        m.active = false
+        game.mobjs[idx] = m
+        player.pickup_timer = 10
+        game.sound_events = game.sound_events | SFX_PICKUP
+    }
+    picked
+}
+
+pub fn alert_monsters(map: MapData, player: Player, mut game: GameState, range: f64) -> () {
+    let r2 = range * range
+    for i in 0..game.mobjs.len() {
+        let m = game.mobjs[i]
+        if !m.active || m.category != CAT_MONSTER || m.state != AI_IDLE || m.hp <= 0 {
+            continue
+        }
+        let dx = player.x - m.x
+        let dy = player.y - m.y
+        if dx * dx + dy * dy <= r2 {
+            if game_line_of_sight(map, game.sector_floors, game.sector_ceils, m.x, m.y, player.x, player.y) {
+                m.state = AI_CHASE
+                m.state_timer = 6
+                game.mobjs[i] = m
+                game.sound_events = game.sound_events | SFX_MONSTER_SIGHT
+            }
+        }
+    }
+}
+
+pub fn damage_mobj(map: MapData, mut player: Player, mut game: GameState, idx: u64, dmg: i32) -> () {
+    if idx >= game.mobjs.len() || dmg <= 0 {
+        return
+    }
+    let m = game.mobjs[idx]
+    if !m.active || !m.shootable || m.hp <= 0 {
+        return
+    }
+    m.hp -= dmg
+    if m.hp <= 0 {
+        let m_cat = m.category
+        let m_kind = m.kind
+        let m_x = m.x
+        let m_y = m.y
+        let m_z = m.z
+        m.hp = 0
+        m.state = AI_DEAD
+        m.state_timer = 6
+        m.frame = 0
+        m.solid = false
+        m.shootable = false
+        game.mobjs[idx] = m
+
+        if m_cat == CAT_BARREL {
+            game.sound_events = game.sound_events | SFX_BARREL_EXPLODE
+            apply_splash_damage(map, mut player, mut game, m_x, m_y, 128, 128.0, idx.to_i64())
+        } else if m_cat == CAT_MONSTER {
+            game.kills += 1
+            game.sound_events = game.sound_events | SFX_MONSTER_DEATH
+            // Loot drops (classic DOOM)
+            if m_kind == MT_ZOMBIEMAN {
+                if make_mobj(MT_CLIP, m_x, m_y, m_z, 0.0, true) is .Some(drop) {
+                    game.mobjs.push(drop)
+                }
+            } else if m_kind == MT_SHOTGUNGUY {
+                if make_mobj(MT_SHOTGUN, m_x, m_y, m_z, 0.0, true) is .Some(drop) {
+                    game.mobjs.push(drop)
+                }
+            }
+        }
+    } else {
+        if m.category == CAT_MONSTER {
+            m.state = AI_PAIN
+            m.state_timer = 6
+            game.sound_events = game.sound_events | SFX_MONSTER_PAIN
+        }
+        game.mobjs[idx] = m
+    }
+}
+
+pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
+    let n = game.mobjs.len()
+    for i in 0..n {
+        let m = game.mobjs[i]
+        if !m.active {
+            continue
+        }
+        if m.category == CAT_PROJECTILE {
+            step_projectile(map, mut player, mut game, i)
+            continue
+        }
+        if m.category == CAT_BARREL {
+            if m.state == AI_DEAD {
+                if m.state_timer > 0 {
+                    m.state_timer -= 1
+                } else {
+                    m.frame += 1
+                    m.state_timer = 5
+                    if m.frame >= 5 {
+                        m.active = false
+                    }
+                }
+                game.mobjs[i] = m
+            } else {
+                // Subtle animated green ooze bubbling on barrels
+                if (game.tick_count % 12) == 0 {
+                    m.frame = if m.frame == 0 { 1 } else { 0 }
+                    game.mobjs[i] = m
+                }
+            }
+            continue
+        }
+        if m.category != CAT_MONSTER {
+            continue
+        }
+
+        // Keep monster resting on dynamic sector floor
+        let (fl, _) = game_floor_ceil_at(map, game.sector_floors, game.sector_ceils, m.x, m.y)
+        m.z = fl
+
+        if m.state == AI_DEAD {
+            let max_death_frame: u8 = if m.kind == MT_DEMON || m.kind == MT_SPECTRE { 5 } else { 4 }
+            if m.frame < max_death_frame {
+                if m.state_timer > 0 {
+                    m.state_timer -= 1
+                } else {
+                    m.frame += 1
+                    m.state_timer = 6
+                }
+            }
+            game.mobjs[i] = m
+            continue
+        }
+
+        if !player.alive {
+            m.state = AI_IDLE
+            game.mobjs[i] = m
+            continue
+        }
+
+        if m.attack_cd > 0 {
+            m.attack_cd -= 1
+        }
+
+        let dx = player.x - m.x
+        let dy = player.y - m.y
+        let dist = det_sqrt(dx * dx + dy * dy)
+        let angle_to_player = game_atan2(dy, dx)
+
+        if m.state == AI_IDLE {
+            // Staggered LOS wake-up check every 8 ticks
+            if ((game.tick_count + i) % 8) == 0 && dist < 1200.0 {
+                if game_line_of_sight(map, game.sector_floors, game.sector_ceils, m.x, m.y, player.x, player.y) {
+                    m.state = AI_CHASE
+                    m.state_timer = 6
+                    m.angle = angle_to_player
+                    m.move_dir = angle_to_player
+                    game.sound_events = game.sound_events | SFX_MONSTER_SIGHT
+                }
+            }
+            game.mobjs[i] = m
+            continue
+        }
+
+        if m.state == AI_PAIN {
+            if m.state_timer > 0 {
+                m.state_timer -= 1
+            } else {
+                m.state = AI_CHASE
+                m.state_timer = 4
+            }
+            game.mobjs[i] = m
+            continue
+        }
+
+        if m.state == AI_ATTACK {
+            m.angle = angle_to_player
+            if m.state_timer > 0 {
+                m.state_timer -= 1
+                if m.state_timer == 6 {
+                    // Execute the attack midway through windup
+                    game.mobjs[i] = m
+                    execute_monster_attack(map, mut player, mut game, i, dist, angle_to_player)
+                    m = game.mobjs[i]
+                }
+            } else {
+                m.state = AI_CHASE
+                m.state_timer = 6
+                m.attack_cd = monster_attack_cooldown(m.kind)
+            }
+            game.mobjs[i] = m
+            continue
+        }
+
+        // AI_CHASE
+        m.angle = angle_to_player
+        if m.state_timer > 0 {
+            m.state_timer -= 1
+        } else {
+            m.frame = (m.frame + 1) % 4
+            m.state_timer = 6
+        }
+
+        // Check melee attack
+        let melee_range = m.radius + PLAYER_RADIUS + 24.0
+        if dist <= melee_range && m.attack_cd == 0 {
+            m.state = AI_ATTACK
+            m.state_timer = 14
+            m.frame = 0
+            game.mobjs[i] = m
+            continue
+        }
+
+        // Check ranged attack (for ranged monsters)
+        let is_melee_only = m.kind == MT_DEMON || m.kind == MT_SPECTRE
+        if !is_melee_only && m.attack_cd == 0 && dist < 900.0 && (game.rng.next_u8() < 24) {
+            if game_line_of_sight(map, game.sector_floors, game.sector_ceils, m.x, m.y, player.x, player.y) {
+                m.state = AI_ATTACK
+                m.state_timer = 16
+                m.frame = 0
+                game.mobjs[i] = m
+                continue
+            }
+        }
+
+        // Move toward player (with simple wall-avoidance jitter)
+        let spd = monster_speed(m.kind)
+        if m.move_count == 0 {
+            m.move_dir = angle_to_player
+            m.move_count = 8
+        } else {
+            m.move_count -= 1
+        }
+        let step_x = det_cos(m.move_dir) * spd
+        let step_y = det_sin(m.move_dir) * spd
+        let nx = m.x + step_x
+        let ny = m.y + step_y
+        let can_x = !collides_world(map, game.sector_floors, game.sector_ceils, nx, m.y, m.z, m.radius, m.height, true)
+        let can_y = !collides_world(map, game.sector_floors, game.sector_ceils, m.x, ny, m.z, m.radius, m.height, true)
+        // Don't walk right into player's center
+        let p_rr = (m.radius + PLAYER_RADIUS) * (m.radius + PLAYER_RADIUS)
+        let moved = false
+        if can_x && ((nx - player.x) * (nx - player.x) + (m.y - player.y) * (m.y - player.y)) >= p_rr * 0.85 {
+            m.x = nx
+            moved = true
+        }
+        if can_y && ((m.x - player.x) * (m.x - player.x) + (ny - player.y) * (ny - player.y)) >= p_rr * 0.85 {
+            m.y = ny
+            moved = true
+        }
+        if !moved {
+            // Pick a deterministic alternate angle around obstacle
+            let jitter = if (game.rng.next_u8() & 1) == 0 { 0.9 } else { -0.9 }
+            m.move_dir = wrap_angle(angle_to_player + jitter)
+            m.move_count = 14
+        }
+        game.mobjs[i] = m
+    }
+}
+
+priv fn execute_monster_attack(map: MapData, mut player: Player, mut game: GameState, idx: u64, dist: f64, angle_to_player: f64) -> () {
+    let m = game.mobjs[idx]
+    let melee_range = m.radius + PLAYER_RADIUS + 28.0
+
+    // Demon / Spectre melee bite
+    if m.kind == MT_DEMON || m.kind == MT_SPECTRE {
+        if dist <= melee_range {
+            let dmg = 4 * game.rng.next_range(1, 10)
+            damage_player(mut player, mut game, dmg)
+        }
+        return
+    }
+
+    // Zombieman hitscan
+    if m.kind == MT_ZOMBIEMAN {
+        game.sound_events = game.sound_events | SFX_PISTOL
+        let spread = game.rng.next_signed().to_f64() * 0.0007
+        let dmg = 3 * game.rng.next_range(1, 5)
+        monster_hitscan_player(map, mut player, mut game, m, angle_to_player + spread, dmg)
+        return
+    }
+
+    // Shotgun Guy 3-pellet hitscan
+    if m.kind == MT_SHOTGUNGUY {
+        game.sound_events = game.sound_events | SFX_SHOTGUN
+        for _ in 0..3 {
+            let spread = game.rng.next_signed().to_f64() * 0.0009
+            let dmg = 3 * game.rng.next_range(1, 5)
+            monster_hitscan_player(map, mut player, mut game, m, angle_to_player + spread, dmg)
+        }
+        return
+    }
+
+    // Imp / Cacodemon / Baron: scratch in melee, else fireball!
+    if dist <= melee_range {
+        let dmg = 3 * game.rng.next_range(1, 8)
+        damage_player(mut player, mut game, dmg)
+        return
+    }
+    spawn_fireball(mut game, idx, m, player, angle_to_player, dist)
+}
+
+priv fn monster_hitscan_player(map: MapData, mut player: Player, mut game: GameState, m: Mobj, angle: f64, dmg: i32) -> () {
+    let wall_dist = game_hitscan_wall_dist(map, game.sector_floors, game.sector_ceils, m.x, m.y, m.z + 32.0, angle, 1500.0)
+    let rdx = det_cos(angle)
+    let rdy = det_sin(angle)
+    let px = player.x - m.x
+    let py = player.y - m.y
+    let proj = px * rdx + py * rdy
+    if proj <= 0.0 || proj >= wall_dist {
+        return
+    }
+    let perp_x = px - rdx * proj
+    let perp_y = py - rdy * proj
+    let hit_r = PLAYER_RADIUS + 4.0
+    if perp_x * perp_x + perp_y * perp_y <= hit_r * hit_r {
+        damage_player(mut player, mut game, dmg)
+    }
+}
+
+priv fn spawn_fireball(mut game: GameState, owner_idx: u64, m: Mobj, player: Player, angle: f64, dist: f64) -> () {
+    let speed = 10.0
+    let start_z = m.z + 32.0
+    let target_z = player.z + 30.0
+    let ticks = if dist > 1.0 { dist / speed } else { 1.0 }
+    let vz = clamp_f64((target_z - start_z) / ticks, -6.0, 6.0)
+    game.mobjs.push(Mobj {
+        kind: MT_FIREBALL
+        category: CAT_PROJECTILE
+        x: m.x + det_cos(angle) * (m.radius + 8.0)
+        y: m.y + det_sin(angle) * (m.radius + 8.0)
+        z: start_z
+        vx: det_cos(angle) * speed
+        vy: det_sin(angle) * speed
+        vz
+        angle
+        radius: 6.0
+        height: 8.0
+        hp: 1
+        max_hp: 1
+        state: AI_PROJECTILE
+        state_timer: 140 // max lifetime ticks
+        attack_cd: 0
+        frame: 0
+        solid: false
+        shootable: false
+        active: true
+        dropped: false
+        owner_idx: owner_idx.to_i32()
+        move_dir: 0.0
+        move_count: 0
+    })
+    game.sound_events = game.sound_events | SFX_FIREBALL
+}
+
+priv fn step_projectile(map: MapData, mut player: Player, mut game: GameState, idx: u64) -> () {
+    let p = game.mobjs[idx]
+    if p.state == AI_DEAD {
+        // Explosion animation (BAL1 C -> D -> E)
+        if p.state_timer > 0 {
+            p.state_timer -= 1
+        } else {
+            p.frame += 1
+            p.state_timer = 4
+            if p.frame >= 3 {
+                p.active = false
+            }
+        }
+        game.mobjs[idx] = p
+        return
+    }
+
+    if p.state_timer == 0 {
+        p.active = false
+        game.mobjs[idx] = p
+        return
+    }
+    p.state_timer -= 1
+    if (game.tick_count % 4) == 0 {
+        p.frame = if p.frame == 0 { 1 } else { 0 }
+    }
+
+    let nx = p.x + p.vx
+    let ny = p.y + p.vy
+    let nz = p.z + p.vz
+
+    // Check wall / floor / ceiling collision
+    let (fl, ce) = game_floor_ceil_at(map, game.sector_floors, game.sector_ceils, nx, ny)
+    let hit_wall = !game_line_of_sight(map, game.sector_floors, game.sector_ceils, p.x, p.y, nx, ny)
+    if hit_wall || nz <= fl || nz + p.height >= ce {
+        p.state = AI_DEAD
+        p.state_timer = 4
+        p.frame = 0
+        game.mobjs[idx] = p
+        return
+    }
+
+    p.x = nx
+    p.y = ny
+    p.z = nz
+
+    // Check player hit
+    let pdx = player.x - p.x
+    let pdy = player.y - p.y
+    let prr = PLAYER_RADIUS + p.radius
+    if pdx * pdx + pdy * pdy <= prr * prr && p.z >= player.z && p.z <= player.z + PLAYER_HEIGHT {
+        let dmg = 3 * game.rng.next_range(1, 8)
+        damage_player(mut player, mut game, dmg)
+        p.state = AI_DEAD
+        p.state_timer = 4
+        p.frame = 0
+        game.mobjs[idx] = p
+        return
+    }
+
+    // Check monster/barrel hit (skipping shooter)
+    for j in 0..game.mobjs.len() {
+        if j == idx || j.to_i32() == p.owner_idx {
+            continue
+        }
+        let target = game.mobjs[j]
+        if !target.active || !target.shootable || target.hp <= 0 {
+            continue
+        }
+        let dx = target.x - p.x
+        let dy = target.y - p.y
+        let rr = target.radius + p.radius
+        if dx * dx + dy * dy <= rr * rr && p.z >= target.z && p.z <= target.z + target.height {
+            let dmg = 3 * game.rng.next_range(1, 8)
+            p.state = AI_DEAD
+            p.state_timer = 4
+            p.frame = 0
+            game.mobjs[idx] = p
+            damage_mobj(map, mut player, mut game, j, dmg)
+            return
+        }
+    }
+
+    game.mobjs[idx] = p
+}
+
+priv fn monster_speed(kind: u16) -> f64 {
+    if kind == MT_DEMON || kind == MT_SPECTRE { return 4.2 }
+    if kind == MT_IMP { return 2.5 }
+    2.2
+}
+
+priv fn monster_attack_cooldown(kind: u16) -> u32 {
+    if kind == MT_DEMON || kind == MT_SPECTRE { return 22 }
+    if kind == MT_SHOTGUNGUY { return 40 }
+    if kind == MT_IMP { return 36 }
+    32
+}
+
+// ---------------------------------------------------------------------------
+// Sprite name & rotation helpers for renderer integration
+// ---------------------------------------------------------------------------
+
+pub fn mobj_is_fullbright(m: Mobj) -> bool {
+    if m.category == CAT_PROJECTILE {
+        return true
+    }
+    if m.category == CAT_BARREL && m.state == AI_DEAD {
+        return true
+    }
+    if m.category == CAT_MONSTER && m.state == AI_ATTACK && m.state_timer <= 8 {
+        return true
+    }
+    let k = m.kind
+    k == 2028 || k == 85 || k == 86 || k == 34 || k == 35 ||
+    k == 44 || k == 45 || k == 46 || k == 55 || k == 56 || k == 57
+}
+
+/// Returns `(sprite_lump_name, rotated)` for a Mobj viewed from `(cam_x, cam_y)`.
+/// Example: `"POSSA1"` (or `"POSSA5"` from behind), `"POSSL0"` (corpse), `"BAR1A0"`, `"BEXPC0"`, `"MEDIA0"`.
+pub fn mobj_sprite_name_for_view(m: Mobj, cam_x: f64, cam_y: f64) -> str {
+    // Projectile
+    if m.category == CAT_PROJECTILE {
+        if m.state == AI_DEAD {
+            if m.frame == 0 { return "BAL1C0" }
+            if m.frame == 1 { return "BAL1D0" }
+            return "BAL1E0"
+        }
+        return if m.frame == 0 { "BAL1A0" } else { "BAL1B0" }
+    }
+
+    // Barrel
+    if m.category == CAT_BARREL {
+        if m.state == AI_DEAD {
+            if m.frame == 0 { return "BEXPA0" }
+            if m.frame == 1 { return "BEXPB0" }
+            if m.frame == 2 { return "BEXPC0" }
+            if m.frame == 3 { return "BEXPD0" }
+            return "BEXPE0"
+        }
+        return if m.frame == 0 { "BAR1A0" } else { "BAR1B0" }
+    }
+
+    // Pickups & Decorations (non-rotated '0')
+    if m.category == CAT_PICKUP || m.category == CAT_DECOR {
+        return static_sprite_name(m.kind)
+    }
+
+    // Monsters
+    let prefix = monster_prefix(m.kind)
+    if m.state == AI_DEAD {
+        let fch = monster_death_frame_char(m.kind, m.frame)
+        return build_sprite_name(prefix, fch, '0')
+    }
+    let base_a: u8 = 'A'
+    let fch: u8 = if m.state == AI_PAIN {
+        if m.kind == MT_IMP || m.kind == MT_DEMON || m.kind == MT_SPECTRE { 'H' } else { 'G' }
+    } else if m.state == AI_ATTACK {
+        if m.state_timer > 8 { 'E' } else { 'F' }
+    } else if m.state == AI_IDLE {
+        'A'
+    } else {
+        // Walk cycle A, B, C, D
+        base_a + (m.frame % 4)
+    }
+    let rot = compute_doom_rotation(m.x, m.y, m.angle, cam_x, cam_y)
+    build_sprite_name(prefix, fch, rot)
+}
+
+priv fn monster_prefix(kind: u16) -> str {
+    if kind == MT_ZOMBIEMAN { return "POSS" }
+    if kind == MT_SHOTGUNGUY { return "SPOS" }
+    if kind == MT_IMP { return "TROO" }
+    if kind == MT_DEMON || kind == MT_SPECTRE { return "SARG" }
+    if kind == MT_CACODEMON { return "HEAD" }
+    if kind == MT_BARON { return "BOSS" }
+    "POSS"
+}
+
+priv fn monster_death_frame_char(kind: u16, frame: u8) -> u8 {
+    let base_i: u8 = 'I'
+    let base_h: u8 = 'H'
+    if kind == MT_IMP {
+        // I, J, K, L, M
+        return base_i + (if frame > 4 { 4 } else { frame })
+    }
+    if kind == MT_DEMON || kind == MT_SPECTRE {
+        // I, J, K, L, M, N
+        return base_i + (if frame > 5 { 5 } else { frame })
+    }
+    // Zombieman / ShotgunGuy: H, I, J, K, L
+    base_h + (if frame > 4 { 4 } else { frame })
+}
+
+priv fn compute_doom_rotation(mx: f64, my: f64, m_angle: f64, cam_x: f64, cam_y: f64) -> u8 {
+    let ang_to_cam = game_atan2(cam_y - my, cam_x - mx)
+    // Angle relative to monster's facing direction (0 = monster facing directly at camera -> rot '1')
+    let rel = wrap_angle(ang_to_cam - m_angle)
+    let norm = if rel < 0.0 { rel + TAU } else { rel }
+    let sector = ((norm + PI / 8.0) / (PI / 4.0)).to_i64() % 8
+    // DOOM rotation indices: 1=front, 2=front-left, 3=left, 4=back-left, 5=back, 6=back-right, 7=right, 8=front-right
+    let base_1: u8 = '1'
+    base_1 + sector.to_u8()
+}
+
+priv fn build_sprite_name(prefix: str, frame: u8, rot: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(6)
+    b.push_str(prefix)
+    b.push_byte(frame)
+    b.push_byte(rot)
+    b.to_str() ?? "POSSA1"
+}
+
+priv fn static_sprite_name(kind: u16) -> str {
+    // Pickups
+    if kind == MT_BLUE_KEY { return "BKEYA0" }
+    if kind == MT_YELLOW_KEY { return "YKEYA0" }
+    if kind == MT_RED_KEY { return "RKEYA0" }
+    if kind == MT_BLUE_SKULL { return "BSKUA0" }
+    if kind == MT_YELLOW_SKULL { return "YSKUA0" }
+    if kind == MT_RED_SKULL { return "RSKUA0" }
+    if kind == MT_STIMPACK { return "STIMA0" }
+    if kind == MT_MEDIKIT { return "MEDIA0" }
+    if kind == MT_SOULSPHERE { return "SOULA0" }
+    if kind == MT_HEALTH_BONUS { return "BON1A0" }
+    if kind == MT_ARMOR_BONUS { return "BON2A0" }
+    if kind == MT_GREEN_ARMOR { return "ARM1A0" }
+    if kind == MT_BLUE_ARMOR { return "ARM2A0" }
+    if kind == MT_CLIP { return "CLIPA0" }
+    if kind == MT_AMMO_BOX { return "AMMOA0" }
+    if kind == MT_SHELLS { return "SHELA0" }
+    if kind == MT_SHELL_BOX { return "SBOXA0" }
+    if kind == MT_BACKPACK { return "BPAKA0" }
+    if kind == MT_SHOTGUN { return "SHOTA0" }
+    if kind == MT_CHAINGUN { return "MGUNA0" }
+    if kind == MT_BERSERK { return "PSTRA0" }
+    if kind == MT_RADSUIT { return "SUITA0" }
+    if kind == MT_COMPMAP { return "PMAPA0" }
+    if kind == MT_LIGHTAMP { return "PVISA0" }
+    if kind == 2003 { return "LAUNA0" }
+    if kind == 2004 { return "PLASA0" }
+    if kind == 2005 { return "CSAWA0" }
+    if kind == 2006 { return "BFUGA0" }
+    if kind == 2010 { return "ROCKA0" }
+    if kind == 2046 { return "BROKA0" }
+    if kind == 2047 { return "CELLA0" }
+    if kind == 17 { return "CELPA0" }
+
+    // Decorations
+    if kind == 2028 { return "COLUA0" }
+    if kind == 85 { return "TLMPA0" }
+    if kind == 86 { return "TLP2A0" }
+    if kind == 48 { return "ELECA0" }
+    if kind == 30 { return "COL1A0" }
+    if kind == 31 { return "COL2A0" }
+    if kind == 32 { return "COL3A0" }
+    if kind == 33 { return "COL4A0" }
+    if kind == 34 { return "CANDA0" }
+    if kind == 35 { return "CBRAA0" }
+    if kind == 44 { return "TBLUA0" }
+    if kind == 45 { return "TGRNA0" }
+    if kind == 46 { return "TREDA0" }
+    if kind == 55 { return "SMBTA0" }
+    if kind == 56 { return "SMGTA0" }
+    if kind == 57 { return "SMRTA0" }
+    if kind == 10 || kind == 12 { return "PLAYW0" }
+    if kind == 15 { return "PLAYN0" }
+    if kind == 18 { return "POSSL0" }
+    if kind == 19 { return "SPOSL0" }
+    if kind == 20 { return "TROOM0" }
+    if kind == 21 { return "SARGN0" }
+    if kind == 24 { return "POL5A0" }
+    if kind == 25 { return "POL1A0" }
+    if kind == 26 { return "POL6A0" }
+    if kind == 27 { return "POL4A0" }
+    if kind == 28 { return "POL2A0" }
+    if kind == 29 { return "POL3A0" }
+    if kind == 43 { return "TRE1A0" }
+    if kind == 47 { return "SMITA0" }
+    if kind == 54 { return "TRE2A0" }
+    "COLUA0"
+}

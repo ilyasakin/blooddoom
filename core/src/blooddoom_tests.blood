@@ -21,6 +21,22 @@ test "player movement updates position and framebuffer" {
     assert eng.frame_hash() != h0
 }
 
+test "step_ex deterministic milliradian mouse look and run speed" {
+    let e1 = Engine.from_demo()?
+    let e2 = Engine.from_demo()?
+    e1.step_ex(INPUT_FORWARD | INPUT_RUN, 250)
+    e2.step_ex(INPUT_FORWARD | INPUT_RUN, 250)
+    assert e1.player.angle == e2.player.angle
+    assert e1.player.x == e2.player.x
+    assert e1.player.y == e2.player.y
+    assert e1.frame_hash() == e2.frame_hash()
+    let st = e1.status()
+    assert st.ticks == 1
+    assert st.alive
+    assert st.health == 100
+    assert st.weapon == WEAPON_PISTOL
+}
+
 test "collision blocks walking through solid walls" {
     let eng = Engine.from_demo()?
     // Walk backward toward south wall at y = -256
@@ -30,8 +46,632 @@ test "collision blocks walking through solid walls" {
     assert eng.player.y > -256.0
 }
 
-test "ansi halfblock produces non-empty escape output" {
+test "step-up onto raised north chamber and gravity drop-off" {
+    let eng = Engine.from_demo()?
+    // Start at (0, -160) facing North. Strafe around central pillar (-48..48), walk into north chamber (y > 128, floor = 24).
+    eng.player.x = 80.0
+    eng.player.y = 80.0
+    eng.player.z = 0.0
+    for _ in 0..20 {
+        eng.step(INPUT_FORWARD)
+    }
+    assert eng.player.y > 128.0
+    assert eng.player.z == 24.0
+
+    // Walk back south off the 24-unit ledge and verify smooth gravity drop-off back to z = 0
+    for _ in 0..25 {
+        eng.step(INPUT_BACK)
+    }
+    assert eng.player.y < 100.0
+    assert eng.player.z == 0.0
+}
+
+test "doors block when closed and open on USE (normal and blue-keyed)" {
+    let wad_bytes = build_gameplay_test_wad()
+    let eng = Engine.from_wad_bytes(wad_bytes)?
+    assert eng.map.name == "E1M1"
+    // Player starts at (0, -120) facing North (90 deg). Door linedef is at y = 0 (sector 1 has floor=0, ceil=0).
+    // Walk up to the closed door and confirm collision blocks walking through.
+    for _ in 0..30 {
+        eng.step(INPUT_FORWARD)
+    }
+    assert eng.player.y < 0.0
+
+    // Press USE to open DR door (special = 1)
+    eng.step(INPUT_USE)
+    assert (eng.game.sound_events & SFX_DOOR_OPEN) != 0
+    // Wait for door ceiling to rise enough for clearance (>= 56)
+    for _ in 0..40 {
+        eng.step(0)
+    }
+    assert eng.game.sector_ceils[1] >= 56.0
+
+    // Now walk through the open door into the north room (y > 64)
+    for _ in 0..35 {
+        eng.step(INPUT_FORWARD)
+    }
+    assert eng.player.y > 64.0
+}
+
+test "keyed door requires matching keycard and unlocks after pickup" {
+    let wad_bytes = build_keyed_door_test_wad()
+    let eng = Engine.from_wad_bytes(wad_bytes)?
+    // Walk up to blue-keyed door (special = 26) without blue key
+    for _ in 0..20 {
+        eng.step(INPUT_FORWARD)
+    }
+    let c0 = eng.game.sector_ceils[1]
+    eng.step(INPUT_USE)
+    assert eng.game.sector_ceils[1] == c0
+    assert (eng.game.sound_events & SFX_DOOR_OPEN) == 0
+
+    // Grant blue key via pickup mobj at player's feet
+    if make_mobj(MT_BLUE_KEY, eng.player.x, eng.player.y, eng.player.z, 0.0, false) is .Some(key_mobj) {
+        eng.game.mobjs.push(key_mobj)
+    }
+    eng.step(0)
+    assert (eng.player.keys_mask & KEY_BLUE) != 0
+    assert (eng.game.sound_events & SFX_PICKUP) != 0
+
+    // Now USE opens the blue door
+    eng.step(INPUT_USE)
+    assert (eng.game.sound_events & SFX_DOOR_OPEN) != 0
+    for _ in 0..35 {
+        eng.step(0)
+    }
+    assert eng.game.sector_ceils[1] >= 56.0
+}
+
+test "lift lowers waits and raises on SR switch" {
+    let wad_bytes = build_lift_exit_test_wad()
+    let eng = Engine.from_wad_bytes(wad_bytes)?
+    // Sector 1 starts at floor = 64, tagged 1. Switch linedef (special=62, tag=1) is right in front of player.
+    assert eng.game.sector_floors[1] == 64.0
+    eng.step(INPUT_USE)
+    assert (eng.game.sound_events & SFX_LIFT) != 0
+    for _ in 0..20 {
+        eng.step(0)
+    }
+    // Lowered to adjacent sector 0 floor (0.0)
+    assert eng.game.sector_floors[1] == 0.0
+    // Wait 110 ticks -> starts raising back up to 64.0
+    for _ in 0..140 {
+        eng.step(0)
+    }
+    assert eng.game.sector_floors[1] == 64.0
+}
+
+test "exit switch advances E1M1 to E1M2 preserving player inventory" {
+    let wad_bytes = build_lift_exit_test_wad()
+    let eng = Engine.from_wad_bytes(wad_bytes)?
+    assert eng.map.name == "E1M1"
+    eng.player.bullets = 77
+    eng.player.health = 85
+    // Turn East (0 deg) toward exit switch (special = 11) and press USE
+    eng.player.angle = 0.0
+    eng.step(INPUT_USE)
+    assert eng.map.name == "E1M2"
+    assert eng.player.bullets == 77
+    assert eng.player.health == 85
+}
+
+test "weapons fire hitscan kill monster drop loot and explode barrels" {
+    let eng = Engine.from_demo()?
+    eng.player.x = 0.0
+    eng.player.y = -180.0
+    eng.player.angle = HALF_PI // facing North (+Y)
+
+    // Spawn a Zombieman directly in front at (0, -80)
+    if make_mobj(MT_ZOMBIEMAN, 0.0, -80.0, 0.0, -HALF_PI, false) is .Some(z) {
+        eng.game.mobjs.push(z)
+        eng.game.total_monsters += 1
+    }
+    let bullets0 = eng.player.bullets
+    // Fire pistol until Zombieman (20 HP) dies
+    for _ in 0..80 {
+        eng.step(INPUT_FIRE)
+        if eng.game.kills >= 1 {
+            break
+        }
+    }
+    assert eng.game.kills == 1
+    assert eng.player.bullets < bullets0
+    // Zombieman should have dropped an ammo clip
+    assert eng.game.mobjs.len() >= 2
+
+    // Spawn an explosive barrel + nearby Imp and blow up barrel with Shotgun!
+    eng.player.weapons_owned = eng.player.weapons_owned | (1 << 3)
+    eng.player.shells = 10
+    eng.game.weapon.current = WEAPON_SHOTGUN
+    eng.game.weapon.fire_timer = 0
+    if make_mobj(MT_BARREL, 0.0, -90.0, 0.0, 0.0, false) is .Some(bar) {
+        eng.game.mobjs.push(bar)
+    }
+    if make_mobj(MT_IMP, 30.0, -90.0, 0.0, -HALF_PI, false) is .Some(imp) {
+        eng.game.mobjs.push(imp)
+        eng.game.total_monsters += 1
+    }
+    let imp_idx = eng.game.mobjs.len() - 1
+    let imp_hp0 = eng.game.mobjs[imp_idx].hp
+    eng.step(INPUT_FIRE)
+    assert (eng.game.sound_events & SFX_SHOTGUN) != 0
+    assert (eng.game.sound_events & SFX_BARREL_EXPLODE) != 0
+    // Imp took splash damage from barrel explosion!
+    assert eng.game.mobjs[imp_idx].hp < imp_hp0
+}
+
+test "pickups grant health armor ammo weapons and auto-switch when dry" {
+    let eng = Engine.from_demo()?
+    eng.player.health = 50
+    eng.player.bullets = 0
+    eng.player.shells = 0
+    // Spawn Medikit, Green Armor, Shotgun at player position
+    if make_mobj(MT_MEDIKIT, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m1) {
+        eng.game.mobjs.push(m1)
+    }
+    if make_mobj(MT_GREEN_ARMOR, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m2) {
+        eng.game.mobjs.push(m2)
+    }
+    if make_mobj(MT_SHOTGUN, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m3) {
+        eng.game.mobjs.push(m3)
+    }
+    eng.step(0)
+    assert eng.player.health == 75
+    assert eng.player.armor == 100
+    assert eng.player.shells == 8
+    assert (eng.player.weapons_owned & (1 << 3)) != 0
+
+    // Let weapon auto-switch settle to Shotgun
+    for _ in 0..12 {
+        eng.step(0)
+    }
+    assert eng.game.weapon.current == WEAPON_SHOTGUN
+
+    // Empty all ammo and press FIRE -> auto-switches to Fist
+    eng.player.shells = 0
+    eng.player.bullets = 0
+    eng.step(INPUT_FIRE)
+    for _ in 0..12 {
+        eng.step(0)
+    }
+    assert eng.game.weapon.current == WEAPON_FIST
+}
+
+test "monster AI wakes up chases shoots fireball and player respawns on death" {
+    let eng = Engine.from_demo()?
+    eng.player.x = 0.0
+    eng.player.y = -180.0
+    eng.player.angle = HALF_PI
+    if make_mobj(MT_IMP, 0.0, -60.0, 0.0, -HALF_PI, false) is .Some(imp) {
+        eng.game.mobjs.push(imp)
+        eng.game.total_monsters += 1
+    }
+    // Step ticks so Imp spots player and chases / attacks
+    let saw_chase = false
+    for _ in 0..40 {
+        eng.step(0)
+        if eng.game.mobjs[0].state != AI_IDLE {
+            saw_chase = true
+        }
+    }
+    assert saw_chase
+
+    // Kill player and verify respawn on USE after death timer
+    damage_player(mut eng.player, mut eng.game, 500)
+    assert !eng.player.alive
+    assert eng.player.health == 0
+    for _ in 0..20 {
+        eng.step(0)
+    }
+    eng.step(INPUT_USE)
+    assert eng.player.alive
+    assert eng.player.health == 100
+}
+
+test "full gameplay simulation is 100% deterministic" {
+    let e1 = Engine.from_demo()?
+    let e2 = Engine.from_demo()?
+    if make_mobj(MT_IMP, 40.0, -70.0, 0.0, -HALF_PI, false) is .Some(m1) {
+        e1.game.mobjs.push(m1)
+    }
+    if make_mobj(MT_IMP, 40.0, -70.0, 0.0, -HALF_PI, false) is .Some(m2) {
+        e2.game.mobjs.push(m2)
+    }
+    let masks: Vec<u32> = [
+        INPUT_FORWARD | INPUT_FIRE,
+        INPUT_FORWARD | INPUT_STRAFE_RIGHT,
+        INPUT_FIRE,
+        INPUT_TURN_LEFT | INPUT_RUN | INPUT_FORWARD,
+        INPUT_USE,
+        INPUT_BACK | INPUT_FIRE,
+        0,
+        INPUT_WEAPON_1 | INPUT_FIRE
+    ]
+    for i in 0..masks.len() {
+        let m = masks[i]
+        let turn: i32 = if (i % 2) == 0 { 35 } else { -20 }
+        e1.step_ex(m, turn)
+        e2.step_ex(m, turn)
+    }
+    assert e1.frame_hash() == e2.frame_hash()
+    assert e1.status_json() == e2.status_json()
+}
+
+test "ansi halfblock and sized output produce non-empty escape output" {
     let eng = Engine.from_demo()?
     let ansi = eng.to_ansi_halfblock()
     assert ansi.len() > 1000
+    let small = eng.to_ansi_halfblock_sized(40, 12)
+    assert small.len() > 200
+    assert small.len() < ansi.len()
+}
+
+test "load_map_by_name switches maps and barrel chain explosions work" {
+    let wad_bytes = build_lift_exit_test_wad()
+    let eng = Engine.from_wad_bytes(wad_bytes)?
+    assert eng.map.name == "E1M1"
+    eng.load_map_by_name("E1M2")?
+    assert eng.map.name == "E1M2"
+
+    // Barrel chain-reaction test
+    let d = Engine.from_demo()?
+    d.player.x = 0.0
+    d.player.y = -180.0
+    d.player.angle = HALF_PI
+    d.player.weapons_owned = d.player.weapons_owned | (1 << 3)
+    d.player.shells = 5
+    d.game.weapon.current = WEAPON_SHOTGUN
+    if make_mobj(MT_BARREL, 0.0, -90.0, 0.0, 0.0, false) is .Some(b1) {
+        d.game.mobjs.push(b1)
+    }
+    if make_mobj(MT_BARREL, 32.0, -90.0, 0.0, 0.0, false) is .Some(b2) {
+        d.game.mobjs.push(b2)
+    }
+    d.step(INPUT_FIRE)
+    assert d.game.mobjs[0].hp == 0
+    assert d.game.mobjs[1].hp == 0
+    assert (d.game.sound_events & SFX_BARREL_EXPLODE) != 0
+}
+
+test "walk-over trigger activates lift and exit" {
+    let wad_bytes = build_walk_trigger_test_wad()
+    let eng = Engine.from_wad_bytes(wad_bytes)?
+    assert eng.map.name == "E1M1"
+    assert eng.game.sector_floors[1] == 64.0
+    // Walk North across walk-over WR lift trigger at y = -40 (special=88, tag=1)
+    for _ in 0..15 {
+        eng.step(INPUT_FORWARD)
+    }
+    assert eng.game.sector_floors[1] < 64.0
+    // Continue walking North across W1 exit trigger at y = 40 (special=52)
+    for _ in 0..25 {
+        eng.step(INPUT_FORWARD)
+        if eng.map.name == "E1M2" {
+            break
+        }
+    }
+    assert eng.map.name == "E1M2"
+}
+
+priv fn build_walk_trigger_test_wad() -> Vec<u8> {
+    let things = std.bytes.Bytes.new()
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, -100)
+    t_push_i16(mut things, 90)
+    t_push_u16(mut things, 1)
+    t_push_u16(mut things, 7)
+
+    let verts = std.bytes.Bytes.new()
+    t_push_vert(mut verts, -128, -160) // 0
+    t_push_vert(mut verts, 128, -160)  // 1
+    t_push_vert(mut verts, 128, 128)   // 2
+    t_push_vert(mut verts, -128, 128)  // 3
+    t_push_vert(mut verts, -128, -40)  // 4
+    t_push_vert(mut verts, 128, -40)   // 5
+    t_push_vert(mut verts, -128, 40)   // 6
+    t_push_vert(mut verts, 128, 40)    // 7
+    t_push_vert(mut verts, 128, 200)   // 8
+    t_push_vert(mut verts, -128, 200)  // 9
+
+    let sectors = std.bytes.Bytes.new()
+    t_push_sector(mut sectors, 0, 128, 0)  // 0: walkable hall
+    t_push_sector(mut sectors, 64, 192, 1) // 1: lift sector tagged 1
+
+    let sidedefs = std.bytes.Bytes.new()
+    t_push_sidedef(mut sidedefs, "STARTAN3", 0) // 0
+    t_push_sidedef(mut sidedefs, "PLAT1", 1)    // 1
+
+    let linedefs = std.bytes.Bytes.new()
+    t_push_linedef(mut linedefs, 0, 1, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 1, 2, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 3, 0, 1, 0, 0, 0, 65535)
+    // Walk-over WR Lift (special=88, tag=1) at y=-40
+    t_push_linedef(mut linedefs, 4, 5, 4, 88, 1, 0, 0)
+    // Walk-over W1 Exit (special=52) at y=40
+    t_push_linedef(mut linedefs, 6, 7, 4, 52, 0, 0, 0)
+    // Adjacent lift sector boundary at y=128
+    t_push_linedef(mut linedefs, 3, 2, 4, 0, 0, 0, 1)
+    t_push_linedef(mut linedefs, 2, 8, 1, 0, 0, 1, 65535)
+    t_push_linedef(mut linedefs, 8, 9, 1, 0, 0, 1, 65535)
+    t_push_linedef(mut linedefs, 9, 3, 1, 0, 0, 1, 65535)
+
+    let l_things = std.bytes.Bytes.into_vec(move things)
+    let l_linedefs = std.bytes.Bytes.into_vec(move linedefs)
+    let l_sidedefs = std.bytes.Bytes.into_vec(move sidedefs)
+    let l_verts = std.bytes.Bytes.into_vec(move verts)
+    let l_sectors = std.bytes.Bytes.into_vec(move sectors)
+
+    let wad = std.bytes.Bytes.new()
+    wad.push_str("IWAD")
+    let off0: u32 = 12
+    let off1: u32 = off0 + l_things.len().to_u32()
+    let off2: u32 = off1 + l_linedefs.len().to_u32()
+    let off3: u32 = off2 + l_sidedefs.len().to_u32()
+    let off4: u32 = off3 + l_verts.len().to_u32()
+    let dir_off: u32 = off4 + l_sectors.len().to_u32()
+
+    wad.push_u32_le(12)
+    wad.push_u32_le(dir_off)
+    wad.push_bytes(l_things)
+    wad.push_bytes(l_linedefs)
+    wad.push_bytes(l_sidedefs)
+    wad.push_bytes(l_verts)
+    wad.push_bytes(l_sectors)
+
+    t_push_dir(mut wad, off0, 0, "E1M1")
+    t_push_dir(mut wad, off0, l_things.len().to_u32(), "THINGS")
+    t_push_dir(mut wad, off1, l_linedefs.len().to_u32(), "LINEDEFS")
+    t_push_dir(mut wad, off2, l_sidedefs.len().to_u32(), "SIDEDEFS")
+    t_push_dir(mut wad, off3, l_verts.len().to_u32(), "VERTEXES")
+    t_push_dir(mut wad, off4, l_sectors.len().to_u32(), "SECTORS")
+
+    t_push_dir(mut wad, off0, 0, "E1M2")
+    t_push_dir(mut wad, off0, l_things.len().to_u32(), "THINGS")
+    t_push_dir(mut wad, off1, l_linedefs.len().to_u32(), "LINEDEFS")
+    t_push_dir(mut wad, off2, l_sidedefs.len().to_u32(), "SIDEDEFS")
+    t_push_dir(mut wad, off3, l_verts.len().to_u32(), "VERTEXES")
+    t_push_dir(mut wad, off4, l_sectors.len().to_u32(), "SECTORS")
+
+    std.bytes.Bytes.into_vec(move wad)
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic mini-WAD builders for unit-testing doors, keys, lifts, and exits
+// ---------------------------------------------------------------------------
+
+priv fn build_gameplay_test_wad() -> Vec<u8> {
+    // Two rooms connected by a closed door sector (sector 1, floor=0, ceil=0, special=1 on south edge)
+    build_two_room_door_wad(1)
+}
+
+priv fn build_keyed_door_test_wad() -> Vec<u8> {
+    // Same layout, but door linedef uses special=26 (Blue Key DR Door)
+    build_two_room_door_wad(26)
+}
+
+priv fn build_two_room_door_wad(door_special: u16) -> Vec<u8> {
+    let things = std.bytes.Bytes.new()
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, -120)
+    t_push_i16(mut things, 90)
+    t_push_u16(mut things, 1)
+    t_push_u16(mut things, 7)
+
+    // South room: (-128..128, -200..0), Door: (-64..64, 0..32), North room: (-128..128, 32..200)
+    let verts = std.bytes.Bytes.new()
+    t_push_vert(mut verts, -128, -200) // 0
+    t_push_vert(mut verts, 128, -200)  // 1
+    t_push_vert(mut verts, 128, 0)     // 2
+    t_push_vert(mut verts, 64, 0)      // 3
+    t_push_vert(mut verts, -64, 0)     // 4
+    t_push_vert(mut verts, -128, 0)    // 5
+    t_push_vert(mut verts, 64, 32)     // 6
+    t_push_vert(mut verts, -64, 32)    // 7
+    t_push_vert(mut verts, 128, 32)    // 8
+    t_push_vert(mut verts, 128, 200)   // 9
+    t_push_vert(mut verts, -128, 200)  // 10
+    t_push_vert(mut verts, -128, 32)   // 11
+
+    let sectors = std.bytes.Bytes.new()
+    t_push_sector(mut sectors, 0, 128, 0) // 0: south room
+    t_push_sector(mut sectors, 0, 0, 0)   // 1: closed door
+    t_push_sector(mut sectors, 0, 128, 0) // 2: north room
+
+    let sidedefs = std.bytes.Bytes.new()
+    t_push_sidedef(mut sidedefs, "STARTAN3", 0) // 0: sec 0 solid
+    t_push_sidedef(mut sidedefs, "BIGDOOR2", 0) // 1: sec 0 facing door
+    t_push_sidedef(mut sidedefs, "DOORTRAK", 1) // 2: sec 1 side
+    t_push_sidedef(mut sidedefs, "STARTAN3", 2) // 3: sec 2 solid
+    t_push_sidedef(mut sidedefs, "BIGDOOR2", 2) // 4: sec 2 facing door
+
+    let linedefs = std.bytes.Bytes.new()
+    // South room walls
+    t_push_linedef(mut linedefs, 0, 1, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 1, 2, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 2, 3, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 4, 5, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 5, 0, 1, 0, 0, 0, 65535)
+    // Door south face (2-sided: front=sec 0, back=sec 1, special=door_special)
+    t_push_linedef(mut linedefs, 4, 3, 4, door_special, 0, 1, 2)
+    // Door jambs
+    t_push_linedef(mut linedefs, 3, 6, 1, 0, 0, 2, 65535)
+    t_push_linedef(mut linedefs, 7, 4, 1, 0, 0, 2, 65535)
+    // Door north face (2-sided: front=sec 2, back=sec 1)
+    t_push_linedef(mut linedefs, 6, 7, 4, door_special, 0, 4, 2)
+    // North room walls
+    t_push_linedef(mut linedefs, 6, 8, 1, 0, 0, 3, 65535)
+    t_push_linedef(mut linedefs, 8, 9, 1, 0, 0, 3, 65535)
+    t_push_linedef(mut linedefs, 9, 10, 1, 0, 0, 3, 65535)
+    t_push_linedef(mut linedefs, 10, 11, 1, 0, 0, 3, 65535)
+    t_push_linedef(mut linedefs, 11, 7, 1, 0, 0, 3, 65535)
+
+    t_assemble_single_map_wad("E1M1", things, linedefs, sidedefs, verts, sectors)
+}
+
+priv fn build_lift_exit_test_wad() -> Vec<u8> {
+    // E1M1: player at (0, 0) facing North (90 deg) toward SR Lift switch (special=62, tag=1) at y=32,
+    // and East (0 deg) toward Exit switch (special=11) at x=32.
+    // Plus a valid E1M2 map in the same IWAD!
+    let things = std.bytes.Bytes.new()
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, 90)
+    t_push_u16(mut things, 1)
+    t_push_u16(mut things, 7)
+
+    let verts = std.bytes.Bytes.new()
+    t_push_vert(mut verts, -128, -128) // 0
+    t_push_vert(mut verts, 32, -128)   // 1
+    t_push_vert(mut verts, 32, 32)     // 2
+    t_push_vert(mut verts, -128, 32)   // 3
+    t_push_vert(mut verts, 32, 160)    // 4
+    t_push_vert(mut verts, -128, 160)  // 5
+
+    let sectors = std.bytes.Bytes.new()
+    t_push_sector(mut sectors, 0, 128, 0)  // 0: main room
+    t_push_sector(mut sectors, 64, 192, 1) // 1: lift platform tagged 1
+
+    let sidedefs = std.bytes.Bytes.new()
+    t_push_sidedef(mut sidedefs, "STARTAN3", 0) // 0
+    t_push_sidedef(mut sidedefs, "PLAT1", 1)    // 1
+
+    let linedefs = std.bytes.Bytes.new()
+    t_push_linedef(mut linedefs, 0, 1, 1, 0, 0, 0, 65535)
+    // East wall at x=32: Exit switch (special=11)
+    t_push_linedef(mut linedefs, 1, 2, 1, 11, 0, 0, 65535)
+    // North divider at y=32: SR Lift switch (special=62, tag=1) between sec 0 and sec 1
+    t_push_linedef(mut linedefs, 3, 2, 4, 62, 1, 0, 1)
+    t_push_linedef(mut linedefs, 3, 0, 1, 0, 0, 0, 65535)
+    // Lift sector outer walls
+    t_push_linedef(mut linedefs, 2, 4, 1, 0, 0, 1, 65535)
+    t_push_linedef(mut linedefs, 4, 5, 1, 0, 0, 1, 65535)
+    t_push_linedef(mut linedefs, 5, 3, 1, 0, 0, 1, 65535)
+
+    let l_things = std.bytes.Bytes.into_vec(move things)
+    let l_linedefs = std.bytes.Bytes.into_vec(move linedefs)
+    let l_sidedefs = std.bytes.Bytes.into_vec(move sidedefs)
+    let l_verts = std.bytes.Bytes.into_vec(move verts)
+    let l_sectors = std.bytes.Bytes.into_vec(move sectors)
+
+    let wad = std.bytes.Bytes.new()
+    wad.push_str("IWAD")
+    let num_lumps: u32 = 12
+    let off0: u32 = 12
+    let off1: u32 = off0 + l_things.len().to_u32()
+    let off2: u32 = off1 + l_linedefs.len().to_u32()
+    let off3: u32 = off2 + l_sidedefs.len().to_u32()
+    let off4: u32 = off3 + l_verts.len().to_u32()
+    let dir_off: u32 = off4 + l_sectors.len().to_u32()
+
+    wad.push_u32_le(num_lumps)
+    wad.push_u32_le(dir_off)
+    wad.push_bytes(l_things)
+    wad.push_bytes(l_linedefs)
+    wad.push_bytes(l_sidedefs)
+    wad.push_bytes(l_verts)
+    wad.push_bytes(l_sectors)
+
+    // E1M1 directory entries
+    t_push_dir(mut wad, off0, 0, "E1M1")
+    t_push_dir(mut wad, off0, l_things.len().to_u32(), "THINGS")
+    t_push_dir(mut wad, off1, l_linedefs.len().to_u32(), "LINEDEFS")
+    t_push_dir(mut wad, off2, l_sidedefs.len().to_u32(), "SIDEDEFS")
+    t_push_dir(mut wad, off3, l_verts.len().to_u32(), "VERTEXES")
+    t_push_dir(mut wad, off4, l_sectors.len().to_u32(), "SECTORS")
+
+    // E1M2 directory entries (reuses the same geometry bytes)
+    t_push_dir(mut wad, off0, 0, "E1M2")
+    t_push_dir(mut wad, off0, l_things.len().to_u32(), "THINGS")
+    t_push_dir(mut wad, off1, l_linedefs.len().to_u32(), "LINEDEFS")
+    t_push_dir(mut wad, off2, l_sidedefs.len().to_u32(), "SIDEDEFS")
+    t_push_dir(mut wad, off3, l_verts.len().to_u32(), "VERTEXES")
+    t_push_dir(mut wad, off4, l_sectors.len().to_u32(), "SECTORS")
+
+    std.bytes.Bytes.into_vec(move wad)
+}
+
+priv fn t_assemble_single_map_wad(
+    map_name: str,
+    move things: std.bytes.Bytes,
+    move linedefs: std.bytes.Bytes,
+    move sidedefs: std.bytes.Bytes,
+    move verts: std.bytes.Bytes,
+    move sectors: std.bytes.Bytes
+) -> Vec<u8> {
+    let l_things = std.bytes.Bytes.into_vec(move things)
+    let l_linedefs = std.bytes.Bytes.into_vec(move linedefs)
+    let l_sidedefs = std.bytes.Bytes.into_vec(move sidedefs)
+    let l_verts = std.bytes.Bytes.into_vec(move verts)
+    let l_sectors = std.bytes.Bytes.into_vec(move sectors)
+
+    let wad = std.bytes.Bytes.new()
+    wad.push_str("IWAD")
+    let off0: u32 = 12
+    let off1: u32 = off0 + l_things.len().to_u32()
+    let off2: u32 = off1 + l_linedefs.len().to_u32()
+    let off3: u32 = off2 + l_sidedefs.len().to_u32()
+    let off4: u32 = off3 + l_verts.len().to_u32()
+    let dir_off: u32 = off4 + l_sectors.len().to_u32()
+
+    wad.push_u32_le(6)
+    wad.push_u32_le(dir_off)
+    wad.push_bytes(l_things)
+    wad.push_bytes(l_linedefs)
+    wad.push_bytes(l_sidedefs)
+    wad.push_bytes(l_verts)
+    wad.push_bytes(l_sectors)
+
+    t_push_dir(mut wad, off0, 0, map_name)
+    t_push_dir(mut wad, off0, l_things.len().to_u32(), "THINGS")
+    t_push_dir(mut wad, off1, l_linedefs.len().to_u32(), "LINEDEFS")
+    t_push_dir(mut wad, off2, l_sidedefs.len().to_u32(), "SIDEDEFS")
+    t_push_dir(mut wad, off3, l_verts.len().to_u32(), "VERTEXES")
+    t_push_dir(mut wad, off4, l_sectors.len().to_u32(), "SECTORS")
+
+    std.bytes.Bytes.into_vec(move wad)
+}
+
+priv fn t_push_u16(mut b: std.bytes.Bytes, v: u16) -> () { b.push_u16_le(v) }
+priv fn t_push_i16(mut b: std.bytes.Bytes, v: i16) -> () { b.push_u16_le(v.to_u16()) }
+priv fn t_push_vert(mut b: std.bytes.Bytes, x: i16, y: i16) -> () { t_push_i16(mut b, x); t_push_i16(mut b, y) }
+
+priv fn t_push_name8(mut b: std.bytes.Bytes, s: str) -> () {
+    for i in 0..8 {
+        if i < s.len() { b.push_byte(s.byte(i)) } else { b.push_byte(0) }
+    }
+}
+
+priv fn t_push_sector(mut b: std.bytes.Bytes, floor: i16, ceil: i16, tag: i16) -> () {
+    t_push_i16(mut b, floor)
+    t_push_i16(mut b, ceil)
+    t_push_name8(mut b, "FLOOR4_8")
+    t_push_name8(mut b, "CEIL3_5")
+    t_push_i16(mut b, 200)
+    t_push_i16(mut b, 0)
+    t_push_i16(mut b, tag)
+}
+
+priv fn t_push_sidedef(mut b: std.bytes.Bytes, mid: str, sec: u16) -> () {
+    t_push_i16(mut b, 0)
+    t_push_i16(mut b, 0)
+    t_push_name8(mut b, mid)
+    t_push_name8(mut b, mid)
+    t_push_name8(mut b, mid)
+    t_push_u16(mut b, sec)
+}
+
+priv fn t_push_linedef(mut b: std.bytes.Bytes, v1: u16, v2: u16, flags: u16, sp: u16, tag: u16, r: u16, l: u16) -> () {
+    t_push_u16(mut b, v1)
+    t_push_u16(mut b, v2)
+    t_push_u16(mut b, flags)
+    t_push_u16(mut b, sp)
+    t_push_u16(mut b, tag)
+    t_push_u16(mut b, r)
+    t_push_u16(mut b, l)
+}
+
+priv fn t_push_dir(mut b: std.bytes.Bytes, off: u32, sz: u32, name: str) -> () {
+    b.push_u32_le(off)
+    b.push_u32_le(sz)
+    t_push_name8(mut b, name)
 }

@@ -1,0 +1,308 @@
+namespace blooddoom
+
+pub const WEAPON_FIST: u8 = 1
+pub const WEAPON_PISTOL: u8 = 2
+pub const WEAPON_SHOTGUN: u8 = 3
+pub const WEAPON_CHAINGUN: u8 = 4
+
+@derive(Copy)
+pub struct WeaponState {
+    current: u8
+    pending: u8
+    fire_timer: u32
+    flash_timer: u32
+    anim_frame: u8
+    raise_offset: f64
+}
+
+pub fn WeaponState.new() -> WeaponState {
+    WeaponState {
+        current: WEAPON_PISTOL
+        pending: 0
+        fire_timer: 0
+        flash_timer: 0
+        anim_frame: 0
+        raise_offset: 0.0
+    }
+}
+
+pub fn weapon_ammo(player: Player, weapon: u8) -> i32 {
+    if weapon == WEAPON_FIST {
+        return -1
+    }
+    if weapon == WEAPON_SHOTGUN {
+        return player.shells
+    }
+    player.bullets
+}
+
+pub fn has_weapon_ammo(player: Player, weapon: u8) -> bool {
+    if weapon == WEAPON_FIST {
+        return true
+    }
+    weapon_ammo(player, weapon) > 0
+}
+
+pub fn pick_best_weapon(player: Player) -> u8 {
+    if (player.weapons_owned & (1 << 4)) != 0 && player.bullets > 0 {
+        return WEAPON_CHAINGUN
+    }
+    if (player.weapons_owned & (1 << 3)) != 0 && player.shells > 0 {
+        return WEAPON_SHOTGUN
+    }
+    if (player.weapons_owned & (1 << 2)) != 0 && player.bullets > 0 {
+        return WEAPON_PISTOL
+    }
+    WEAPON_FIST
+}
+
+pub fn step_weapons(map: MapData, mut player: Player, mut game: GameState, input_mask: u32) -> () {
+    // Handle weapon select inputs (1..4)
+    let requested: u8 = 0
+    if (input_mask & INPUT_WEAPON_1) != 0 { requested = WEAPON_FIST }
+    else if (input_mask & INPUT_WEAPON_2) != 0 { requested = WEAPON_PISTOL }
+    else if (input_mask & INPUT_WEAPON_3) != 0 { requested = WEAPON_SHOTGUN }
+    else if (input_mask & INPUT_WEAPON_4) != 0 { requested = WEAPON_CHAINGUN }
+
+    if requested != 0 && requested != game.weapon.current {
+        let bit: u8 = 1 << requested
+        if (player.weapons_owned & bit) != 0 {
+            game.weapon.pending = requested
+        }
+    }
+
+    // Tick timers
+    if game.weapon.flash_timer > 0 {
+        game.weapon.flash_timer -= 1
+    }
+    if game.weapon.fire_timer > 0 {
+        game.weapon.fire_timer -= 1
+        update_weapon_anim_frame(mut game.weapon)
+    } else {
+        game.weapon.anim_frame = 0
+    }
+
+    // Process pending weapon switch smoothly
+    if game.weapon.pending != 0 && game.weapon.fire_timer == 0 {
+        game.weapon.raise_offset = game.weapon.raise_offset + 12.0
+        if game.weapon.raise_offset >= 48.0 {
+            game.weapon.current = game.weapon.pending
+            game.weapon.pending = 0
+        }
+        return
+    }
+    if game.weapon.raise_offset > 0.0 {
+        game.weapon.raise_offset = game.weapon.raise_offset - 12.0
+        if game.weapon.raise_offset < 0.0 {
+            game.weapon.raise_offset = 0.0
+        }
+        return
+    }
+
+    // Fire when ready
+    if (input_mask & INPUT_FIRE) != 0 && game.weapon.fire_timer == 0 {
+        if !has_weapon_ammo(player, game.weapon.current) {
+            let best = pick_best_weapon(player)
+            if best != game.weapon.current {
+                game.weapon.pending = best
+            }
+            return
+        }
+        fire_current_weapon(map, mut player, mut game)
+    }
+}
+
+priv fn update_weapon_anim_frame(mut ws: WeaponState) -> () {
+    let w = ws.current
+    let t = ws.fire_timer
+    if w == WEAPON_FIST {
+        ws.anim_frame = if t > 10 { 1 } else if t > 5 { 2 } else { 3 }
+    } else if w == WEAPON_PISTOL {
+        ws.anim_frame = if t > 8 { 1 } else if t > 4 { 2 } else { 3 }
+    } else if w == WEAPON_SHOTGUN {
+        ws.anim_frame = if t > 22 { 1 } else if t > 14 { 2 } else if t > 6 { 3 } else { 2 }
+    } else {
+        ws.anim_frame = if (t % 2) == 0 { 1 } else { 2 }
+    }
+}
+
+priv fn fire_current_weapon(map: MapData, mut player: Player, mut game: GameState) -> () {
+    let w = game.weapon.current
+    if w == WEAPON_FIST {
+        game.weapon.fire_timer = 14
+        game.weapon.flash_timer = 0
+        game.weapon.anim_frame = 1
+        game.sound_events = game.sound_events | SFX_PUNCH
+        let dmg = 2 * game.rng.next_range(1, 10)
+        fire_hitscan_ray(map, mut player, mut game, player.angle, 64.0, dmg)
+        return
+    }
+    if w == WEAPON_PISTOL {
+        if player.bullets <= 0 {
+            return
+        }
+        player.bullets -= 1
+        game.weapon.fire_timer = 12
+        game.weapon.flash_timer = 3
+        game.weapon.anim_frame = 1
+        game.sound_events = game.sound_events | SFX_PISTOL
+        let spread = game.rng.next_signed().to_f64() * 0.00009
+        let dmg = 5 * game.rng.next_range(1, 3)
+        fire_hitscan_ray(map, mut player, mut game, player.angle + spread, 2048.0, dmg)
+        alert_monsters(map, player, mut game, 750.0)
+        return
+    }
+    if w == WEAPON_SHOTGUN {
+        if player.shells <= 0 {
+            return
+        }
+        player.shells -= 1
+        game.weapon.fire_timer = 28
+        game.weapon.flash_timer = 4
+        game.weapon.anim_frame = 1
+        game.sound_events = game.sound_events | SFX_SHOTGUN
+        // 7 deterministic pellets across classic DOOM shotgun cone
+        for _ in 0..7 {
+            let spread = game.rng.next_signed().to_f64() * 0.00035
+            let dmg = 5 * game.rng.next_range(1, 3)
+            fire_hitscan_ray(map, mut player, mut game, player.angle + spread, 2048.0, dmg)
+        }
+        alert_monsters(map, player, mut game, 900.0)
+        return
+    }
+    // WEAPON_CHAINGUN
+    if player.bullets <= 0 {
+        return
+    }
+    player.bullets -= 1
+    game.weapon.fire_timer = 4
+    game.weapon.flash_timer = 2
+    game.weapon.anim_frame = 1
+    game.sound_events = game.sound_events | SFX_PISTOL
+    let spread = game.rng.next_signed().to_f64() * 0.00018
+    let dmg = 5 * game.rng.next_range(1, 3)
+    fire_hitscan_ray(map, mut player, mut game, player.angle + spread, 2048.0, dmg)
+    alert_monsters(map, player, mut game, 800.0)
+}
+
+priv fn fire_hitscan_ray(map: MapData, mut player: Player, mut game: GameState, angle: f64, max_dist: f64, dmg: i32) -> () {
+    let eye_z = player.z + 32.0
+    let wall_dist = game_hitscan_wall_dist(map, game.sector_floors, game.sector_ceils, player.x, player.y, eye_z, angle, max_dist)
+    let rdx = det_cos(angle)
+    let rdy = det_sin(angle)
+
+    let best_dist = wall_dist
+    let hit_idx: i64 = -1
+
+    for i in 0..game.mobjs.len() {
+        let m = game.mobjs[i]
+        if !m.active || !m.shootable || m.hp <= 0 {
+            continue
+        }
+        // Ray vs cylinder in XY plane
+        let mx = m.x - player.x
+        let my = m.y - player.y
+        let proj = mx * rdx + my * rdy
+        if proj <= 0.0 || proj >= best_dist {
+            continue
+        }
+        let perp_x = mx - rdx * proj
+        let perp_y = my - rdy * proj
+        let hit_r = m.radius + 4.0
+        if perp_x * perp_x + perp_y * perp_y <= hit_r * hit_r {
+            // Vertical auto-aim window (classic DOOM generous vertical hitscan)
+            let dz = abs_f64((m.z + m.height * 0.5) - eye_z)
+            if dz <= proj * 0.45 + 64.0 {
+                best_dist = proj
+                hit_idx = i.to_i64()
+            }
+        }
+    }
+
+    if hit_idx >= 0 {
+        damage_mobj(map, mut player, mut game, hit_idx.to_u64(), dmg)
+    }
+}
+
+pub fn apply_splash_damage(
+    map: MapData,
+    mut player: Player,
+    mut game: GameState,
+    cx: f64,
+    cy: f64,
+    max_dmg: i32,
+    radius: f64,
+    skip_idx: i64
+) -> () {
+    // Player splash damage
+    let pdx = player.x - cx
+    let pdy = player.y - cy
+    let pdist = det_sqrt(pdx * pdx + pdy * pdy)
+    if pdist < radius {
+        if game_line_of_sight(map, game.sector_floors, game.sector_ceils, cx, cy, player.x, player.y) {
+            let dmg = ((radius - pdist) / radius * max_dmg.to_f64()).to_i32()
+            if dmg > 0 {
+                damage_player(mut player, mut game, dmg)
+            }
+        }
+    }
+
+    // Mobj splash damage (including chain-reacting barrels!)
+    let n = game.mobjs.len()
+    for i in 0..n {
+        if i.to_i64() == skip_idx {
+            continue
+        }
+        let m = game.mobjs[i]
+        if !m.active || !m.shootable || m.hp <= 0 {
+            continue
+        }
+        let dx = m.x - cx
+        let dy = m.y - cy
+        let dist = det_sqrt(dx * dx + dy * dy)
+        if dist < radius {
+            if game_line_of_sight(map, game.sector_floors, game.sector_ceils, cx, cy, m.x, m.y) {
+                let dmg = ((radius - dist) / radius * max_dmg.to_f64()).to_i32()
+                if dmg > 0 {
+                    damage_mobj(map, mut player, mut game, i, dmg)
+                }
+            }
+        }
+    }
+}
+
+pub fn weapon_sprite_name(ws: WeaponState) -> str {
+    let w = ws.current
+    let f = ws.anim_frame
+    if w == WEAPON_FIST {
+        if f == 1 { return "PUNGB0" }
+        if f == 2 { return "PUNGC0" }
+        if f == 3 { return "PUNGD0" }
+        return "PUNGA0"
+    }
+    if w == WEAPON_PISTOL {
+        if f == 1 { return "PISGB0" }
+        if f == 2 { return "PISGC0" }
+        if f == 3 { return "PISGD0" }
+        return "PISGA0"
+    }
+    if w == WEAPON_SHOTGUN {
+        if f == 1 { return "SHTGB0" }
+        if f == 2 { return "SHTGC0" }
+        if f == 3 { return "SHTGD0" }
+        return "SHTGA0"
+    }
+    if f == 1 { return "CHGGB0" }
+    if f == 2 { return "CHGGA0" }
+    "CHGGA0"
+}
+
+pub fn weapon_flash_name(ws: WeaponState) -> str {
+    if ws.flash_timer == 0 {
+        return ""
+    }
+    if ws.current == WEAPON_PISTOL { return "PISFA0" }
+    if ws.current == WEAPON_SHOTGUN { return "SHTFA0" }
+    if ws.current == WEAPON_CHAINGUN { return "CHGFA0" }
+    ""
+}

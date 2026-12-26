@@ -1,24 +1,10 @@
 namespace blooddoom
 
-pub const INPUT_FORWARD: u32 = 1
-pub const INPUT_BACK: u32 = 2
-pub const INPUT_TURN_LEFT: u32 = 4
-pub const INPUT_TURN_RIGHT: u32 = 8
-pub const INPUT_STRAFE_LEFT: u32 = 16
-pub const INPUT_STRAFE_RIGHT: u32 = 32
-
-pub struct Player {
-    x: f64
-    y: f64
-    z: f64
-    angle: f64
-    health: i32
-    ammo: i32
-}
-
 pub struct Engine {
+    wad: WadFile
     map: MapData
     player: Player
+    game: GameState
     fb: Framebuffer
     ticks: u64
 }
@@ -35,6 +21,19 @@ pub struct EngineStatus {
     player_x: i64
     player_y: i64
     frame_hash: u64
+    player_z: i64
+    player_angle_mrad: i64
+    health: i32
+    armor: i32
+    ammo: i32
+    bullets: i32
+    shells: i32
+    weapon: u8
+    keys_mask: u32
+    kills: u32
+    total_monsters: u32
+    sound_events: u32
+    alive: bool
 }
 
 pub fn Engine.from_wad_bytes(bytes: Vec<u8>) -> Engine fails { WadError } {
@@ -43,68 +42,141 @@ pub fn Engine.from_wad_bytes(bytes: Vec<u8>) -> Engine fails { WadError } {
         fail WadError { message: "no playable map found in WAD" }
     }
     let map = wad.load_map(map_idx)?
-    let player = spawn_player(map)
+    let game = GameState.from_map(map)
+    let player = spawn_player(map, game.sector_floors, game.sector_ceils)
     let fb = Framebuffer.new()
-    render_frame(map, player.x, player.y, player.z, player.angle, mut fb)
-    Engine { map, player, fb, ticks: 0 }
+    render_engine_frame(map, player, game, mut fb)
+    Engine { wad, map, player, game, fb, ticks: 0 }
 }
 
 pub fn Engine.from_demo() -> Engine fails { WadError } {
     Engine.from_wad_bytes(build_demo_wad())?
 }
 
-priv fn spawn_player(map: MapData) -> Player {
-    for t in map.things {
-        if t.kind == 1 {
-            let rad = wrap_angle(t.angle_deg.to_f64() * PI / 180.0)
-            return Player {
-                x: t.x.to_f64()
-                y: t.y.to_f64()
-                z: 0.0
-                angle: rad
-                health: 100
-                ammo: 50
-            }
-        }
+pub fn Engine.load_map_by_name(mut eng: Engine, name: str) -> () fails { WadError } {
+    let .Some(map_idx) = eng.wad.find_lump(name) else {
+        fail WadError { message: "map '$name' not found in WAD" }
     }
-    Player { x: 0.0, y: 0.0, z: 0.0, angle: 0.0, health: 100, ammo: 50 }
+    let map = eng.wad.load_map(map_idx)?
+    let game = GameState.from_map(map)
+    let player = spawn_player(map, game.sector_floors, game.sector_ceils)
+    eng.map = map
+    eng.game = game
+    eng.player = player
+    eng.ticks = 0
+    render_engine_frame(eng.map, eng.player, eng.game, mut eng.fb)
 }
 
 pub fn Engine.step(mut eng: Engine, input_mask: u32) -> () {
-    let turn_speed = 0.06
-    let move_speed = 6.0
+    eng.step_ex(input_mask, 0)
+}
 
-    if (input_mask & INPUT_TURN_LEFT) != 0 {
-        eng.player.angle = wrap_angle(eng.player.angle + turn_speed)
-    }
-    if (input_mask & INPUT_TURN_RIGHT) != 0 {
-        eng.player.angle = wrap_angle(eng.player.angle - turn_speed)
-    }
-
-    let fwd_x = det_cos(eng.player.angle)
-    let fwd_y = det_sin(eng.player.angle)
-    let right_x = fwd_y
-    let right_y = -fwd_x
-
-    let dx = 0.0
-    let dy = 0.0
-    if (input_mask & INPUT_FORWARD) != 0 { dx = dx + fwd_x * move_speed; dy = dy + fwd_y * move_speed }
-    if (input_mask & INPUT_BACK) != 0 { dx = dx - fwd_x * move_speed; dy = dy - fwd_y * move_speed }
-    if (input_mask & INPUT_STRAFE_LEFT) != 0 { dx = dx - right_x * move_speed; dy = dy - right_y * move_speed }
-    if (input_mask & INPUT_STRAFE_RIGHT) != 0 { dx = dx + right_x * move_speed; dy = dy + right_y * move_speed }
-
-    // Try axis-independent sliding collision against 1-sided walls
-    let nx = eng.player.x + dx
-    if !collides_solid(eng.map, nx, eng.player.y, 16.0) {
-        eng.player.x = nx
-    }
-    let ny = eng.player.y + dy
-    if !collides_solid(eng.map, eng.player.x, ny, 16.0) {
-        eng.player.y = ny
-    }
-
+pub fn Engine.step_ex(mut eng: Engine, input_mask: u32, turn_mrad: i32) -> () {
+    step_game(eng.map, mut eng.player, mut eng.game, input_mask, turn_mrad)
     eng.ticks += 1
-    render_frame(eng.map, eng.player.x, eng.player.y, eng.player.z, eng.player.angle, mut eng.fb)
+
+    if eng.game.level_exit {
+        eng.game.level_exit = false
+        advance_to_next_map(mut eng)
+    } else if eng.game.respawn_requested {
+        eng.game.respawn_requested = false
+        reload_current_map(mut eng)
+    }
+
+    render_engine_frame(eng.map, eng.player, eng.game, mut eng.fb)
+}
+
+priv fn advance_to_next_map(mut eng: Engine) -> () {
+    let prev_health = eng.player.health
+    let prev_armor = eng.player.armor
+    let prev_armor_type = eng.player.armor_type
+    let prev_bullets = eng.player.bullets
+    let prev_shells = eng.player.shells
+    let prev_weapons = eng.player.weapons_owned
+    let prev_cur_weapon = eng.game.weapon.current
+    let saved_sfx = eng.game.sound_events
+
+    if find_next_map_idx(eng.wad, eng.map.name) is .Some(next_idx) {
+        let loaded: Option<MapData> = try {
+            let m = eng.wad.load_map(next_idx)?
+            .Some(m)
+        } catch {
+            WadError { .. } => .None
+        }
+        if loaded is .Some(next_map) {
+            let next_game = GameState.from_map(next_map)
+            let next_player = spawn_player(next_map, next_game.sector_floors, next_game.sector_ceils)
+            // Carry over inventory across levels like classic DOOM
+            next_player.health = if prev_health > 0 { prev_health } else { 100 }
+            next_player.armor = prev_armor
+            next_player.armor_type = prev_armor_type
+            next_player.bullets = prev_bullets
+            next_player.shells = prev_shells
+            next_player.weapons_owned = prev_weapons
+            next_game.weapon.current = prev_cur_weapon
+            next_player.ammo = weapon_ammo(next_player, prev_cur_weapon)
+            next_game.sound_events = saved_sfx
+            eng.map = next_map
+            eng.game = next_game
+            eng.player = next_player
+            return
+        }
+    }
+    // No next map in WAD: restart current map cleanly
+    reload_current_map(mut eng)
+    eng.game.sound_events = saved_sfx
+}
+
+priv fn reload_current_map(mut eng: Engine) -> () {
+    let fresh_game = GameState.from_map(eng.map)
+    let fresh_player = spawn_player(eng.map, fresh_game.sector_floors, fresh_game.sector_ceils)
+    eng.game = fresh_game
+    eng.player = fresh_player
+}
+
+/// Fallback next-map lookup (will delegate directly to `wad.find_next_map` once wad-assets merges).
+priv fn find_next_map_idx(w: WadFile, current: str) -> Option<u64> {
+    // Handle E<e>M<m> (e.g. E1M1 -> E1M2)
+    if current.len() == 4 && current.byte(0) == 'E' && current.byte(2) == 'M' {
+        let ep = current.byte(1)
+        let m = current.byte(3)
+        if m >= '1' && m < '9' {
+            let nb = std.bytes.Bytes.with_capacity(4)
+            nb.push_byte('E')
+            nb.push_byte(ep)
+            nb.push_byte('M')
+            nb.push_byte(m + 1)
+            let next_name = nb.to_str() ?? ""
+            if w.find_lump(next_name) is .Some(idx) {
+                return .Some(idx)
+            }
+        }
+    }
+    // Handle MAP<nn> (e.g. MAP01 -> MAP02)
+    if current.len() == 5 && current.starts_with("MAP") {
+        let d1 = current.byte(3)
+        let d2 = current.byte(4)
+        if d1 >= '0' && d1 <= '9' && d2 >= '0' && d2 <= '9' {
+            let num = (d1 - '0').to_u64() * 10 + (d2 - '0').to_u64() + 1
+            if num <= 99 {
+                let nb = std.bytes.Bytes.with_capacity(5)
+                let base_0: u64 = '0'
+                nb.push_str("MAP")
+                nb.push_byte((base_0 + num / 10).to_u8())
+                nb.push_byte((base_0 + num % 10).to_u8())
+                let next_name = nb.to_str() ?? ""
+                if w.find_lump(next_name) is .Some(idx) {
+                    return .Some(idx)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn render_engine_frame(map: MapData, player: Player, game: GameState, mut fb: Framebuffer) -> () {
+    let _ = game
+    render_frame(map, player.x, player.y, player.view_z - PLAYER_EYE_HEIGHT, player.angle, mut fb)
 }
 
 pub fn Engine.frame_hash(eng: Engine) -> u64 {
@@ -123,6 +195,19 @@ pub fn Engine.status(eng: Engine) -> EngineStatus {
         player_x: eng.player.x.to_i64()
         player_y: eng.player.y.to_i64()
         frame_hash: eng.frame_hash()
+        player_z: eng.player.z.to_i64()
+        player_angle_mrad: (eng.player.angle * 1000.0).to_i64()
+        health: eng.player.health
+        armor: eng.player.armor
+        ammo: weapon_ammo(eng.player, eng.game.weapon.current)
+        bullets: eng.player.bullets
+        shells: eng.player.shells
+        weapon: eng.game.weapon.current
+        keys_mask: eng.player.keys_mask
+        kills: eng.game.kills
+        total_monsters: eng.game.total_monsters
+        sound_events: eng.game.sound_events
+        alive: eng.player.alive
     }
 }
 
@@ -144,8 +229,14 @@ pub fn Engine.to_ppm(eng: Engine) -> Vec<u8> {
 
 /// Renders a downsampled 80x25 UTF-8 truecolor half-block frame for terminals.
 pub fn Engine.to_ansi_halfblock(eng: Engine) -> str {
-    let cols: u64 = 80
-    let rows: u64 = 25
+    eng.to_ansi_halfblock_sized(80, 25)
+}
+
+/// Renders a downsampled `cols` x `rows` UTF-8 truecolor half-block frame for terminals.
+pub fn Engine.to_ansi_halfblock_sized(eng: Engine, cols: u64, rows: u64) -> str {
+    if cols == 0 || rows == 0 {
+        return ""
+    }
     let out = std.bytes.Bytes.with_capacity(cols * rows * 28)
     for r in 0..rows {
         let y_top = (r * 2) * SCREEN_H / (rows * 2)
@@ -171,44 +262,4 @@ pub fn Engine.to_ansi_halfblock(eng: Engine) -> str {
         out.push_str("\x1b[0m\n")
     }
     out.to_str() ?? ""
-}
-
-priv fn collides_solid(map: MapData, x: f64, y: f64, radius: f64) -> bool {
-    let r2 = radius * radius
-    for ld in map.linedefs {
-        let is_two_sided = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
-        if is_two_sided {
-            continue
-        }
-        let v1_idx = ld.v1.to_u64()
-        let v2_idx = ld.v2.to_u64()
-        if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
-            continue
-        }
-        let x1 = map.vertices[v1_idx].x.to_f64()
-        let y1 = map.vertices[v1_idx].y.to_f64()
-        let x2 = map.vertices[v2_idx].x.to_f64()
-        let y2 = map.vertices[v2_idx].y.to_f64()
-        if dist_sq_point_segment(x, y, x1, y1, x2, y2) < r2 {
-            return true
-        }
-    }
-    false
-}
-
-priv fn dist_sq_point_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
-    let dx = x2 - x1
-    let dy = y2 - y1
-    let len_sq = dx * dx + dy * dy
-    if len_sq < 0.000001 {
-        let ex = px - x1
-        let ey = py - y1
-        return ex * ex + ey * ey
-    }
-    let t = clamp_f64(((px - x1) * dx + (py - y1) * dy) / len_sq, 0.0, 1.0)
-    let cx = x1 + t * dx
-    let cy = y1 + t * dy
-    let ex = px - cx
-    let ey = py - cy
-    ex * ex + ey * ey
 }
