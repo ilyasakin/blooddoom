@@ -150,12 +150,56 @@ pub fn parse_wad(bytes: Vec<u8>) -> WadFile fails { WadError } {
 
 pub fn WadFile.find_lump(w: WadFile, name: str) -> Option<u64> {
     let target = to_upper_ascii(name)
-    for i in 0..w.lumps.len() {
+    // Last-wins backward scan matching vanilla DOOM W_CheckNumForName (for PWAD overrides)
+    let i = w.lumps.len()
+    while i > 0 {
+        i -= 1
         if w.lumps[i].name == target {
             return .Some(i)
         }
     }
     .None
+}
+
+/// Appends a PWAD onto a base WAD with adjusted lump `filepos` offsets so PWAD maps,
+/// textures, flats, sprites, palettes, and patches override the base IWAD cleanly.
+pub fn WadFile.merge_pwad(base: WadFile, pwad_bytes: Vec<u8>) -> WadFile fails { WadError } {
+    let pwad = parse_wad(pwad_bytes)?
+    let base_len = base.bytes.len()
+    if base_len + pwad.bytes.len() > 4294967295 {
+        fail WadError { message: "merged WAD exceeds 4 GiB limit" }
+    }
+    let offset = base_len.to_u32()
+
+    let merged_bytes: Vec<u8> = Vec.with_capacity<u8>(base_len + pwad.bytes.len())
+    for i in 0..base_len {
+        merged_bytes.push(base.bytes[i])
+    }
+    for i in 0..pwad.bytes.len() {
+        merged_bytes.push(pwad.bytes[i])
+    }
+
+    let merged_lumps: Vec<LumpEntry> = Vec.with_capacity<LumpEntry>(base.lumps.len() + pwad.lumps.len())
+    for le in base.lumps {
+        merged_lumps.push(LumpEntry {
+            filepos: le.filepos
+            size: le.size
+            name: le.name.clone()
+        })
+    }
+    for le in pwad.lumps {
+        merged_lumps.push(LumpEntry {
+            filepos: if le.size == 0 { offset } else { le.filepos + offset }
+            size: le.size
+            name: le.name.clone()
+        })
+    }
+
+    WadFile {
+        is_iwad: base.is_iwad
+        bytes: merged_bytes
+        lumps: merged_lumps
+    }
 }
 
 pub fn WadFile.lump_bytes_range(w: WadFile, idx: u64) -> (u64, u64) {
@@ -175,6 +219,7 @@ pub fn WadFile.find_lump_between(w: WadFile, start_marker: str, end_marker: str,
     let e_name = to_upper_ascii(end_marker)
     let target = to_upper_ascii(name)
     let in_section = false
+    let found: Option<u64> = .None
     for i in 0..w.lumps.len() {
         let ln = w.lumps[i].name
         if !in_section {
@@ -185,11 +230,11 @@ pub fn WadFile.find_lump_between(w: WadFile, start_marker: str, end_marker: str,
             if ln == e_name {
                 in_section = false
             } else if ln == target {
-                return .Some(i)
+                found = .Some(i)
             }
         }
     }
-    .None
+    found
 }
 
 priv fn is_map_marker(w: WadFile, idx: u64) -> bool {
@@ -198,7 +243,10 @@ priv fn is_map_marker(w: WadFile, idx: u64) -> bool {
 
 pub fn WadFile.find_map(w: WadFile, name: str) -> Option<u64> {
     let target = to_upper_ascii(name)
-    for i in 0..w.lumps.len() {
+    // Last-wins backward scan so PWAD maps override IWAD maps
+    let i = w.lumps.len()
+    while i > 0 {
+        i -= 1
         if w.lumps[i].name == target && is_map_marker(w, i) {
             return .Some(i)
         }
@@ -218,8 +266,45 @@ pub fn WadFile.find_first_map(w: WadFile) -> Option<u64> {
     .None
 }
 
+/// Classic DOOM secret exit progression (`g_game.c`):
+/// `E1M3 -> E1M9`, `E2M5 -> E2M9`, `E3M6 -> E3M9`, `E4M2 -> E4M9`, `MAP15 -> MAP31`, `MAP31 -> MAP32`.
+pub fn WadFile.find_secret_next_map(w: WadFile, current: str) -> Option<u64> {
+    let cur = to_upper_ascii(current)
+    let target = if cur == "E1M3" {
+        "E1M9"
+    } else if cur == "E2M5" {
+        "E2M9"
+    } else if cur == "E3M6" {
+        "E3M9"
+    } else if cur == "E4M2" {
+        "E4M9"
+    } else if cur == "MAP15" {
+        "MAP31"
+    } else if cur == "MAP31" {
+        "MAP32"
+    } else {
+        ""
+    }
+    if target.is_empty() {
+        return .None
+    }
+    w.find_map(target)
+}
+
 pub fn WadFile.find_next_map(w: WadFile, current: str) -> Option<u64> {
     let cur = to_upper_ascii(current)
+    // Classic DOOM secret-map return routes (`g_game.c`)
+    if cur == "E1M9" {
+        if w.find_map("E1M4") is .Some(idx) { return .Some(idx) }
+    } else if cur == "E2M9" {
+        if w.find_map("E2M6") is .Some(idx) { return .Some(idx) }
+    } else if cur == "E3M9" {
+        if w.find_map("E3M7") is .Some(idx) { return .Some(idx) }
+    } else if cur == "E4M9" {
+        if w.find_map("E4M3") is .Some(idx) { return .Some(idx) }
+    } else if cur == "MAP31" || cur == "MAP32" {
+        if w.find_map("MAP16") is .Some(idx) { return .Some(idx) }
+    }
     // Classic DOOM ExMy naming (e.g. E1M1 -> E1M2 .. E1M8 -> E2M1)
     if cur.len() == 4 && cur.byte(0) == 'E' && cur.byte(2) == 'M' {
         let ep = cur.byte(1)

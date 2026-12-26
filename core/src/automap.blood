@@ -1,0 +1,344 @@
+namespace blooddoom
+
+// DOOM automap linedef flags
+priv const AM_ML_SECRET: u16 = 32
+priv const AM_ML_DONTDRAW: u16 = 128
+priv const AM_ML_MAPPED: u16 = 256
+
+// Cohen-Sutherland clip outcodes
+priv const CLIP_LEFT: u8 = 1
+priv const CLIP_RIGHT: u8 = 2
+priv const CLIP_BOTTOM: u8 = 4
+priv const CLIP_TOP: u8 = 8
+
+/// Draws the classic DOOM overhead vector automap into the 3D viewport (`0..VIEW_H`),
+/// centered on `(px, py)` with North-up orientation, Bresenham clipped vector lines,
+/// IDDT modes (`1`=normal, `2`=all lines, `3`=all lines + things), and white rotated player arrow.
+pub fn draw_automap(
+    map: MapData,
+    heights: SectorHeights,
+    px: f64,
+    py: f64,
+    angle: f64,
+    mapped_linedefs: Vec<u8>,
+    sprites: Vec<RenderSprite>,
+    mode: u8,
+    zoom: f64,
+    has_allmap: bool,
+    mut fb: Framebuffer
+) -> () {
+    // 1. Clear viewport (0..VIEW_H) to pure black (never touches STBAR y=168..200)
+    let total_px = SCREEN_W * VIEW_H
+    let p: u64 = 0
+    for _ in 0..total_px {
+        fb.rgba[p] = 0
+        fb.rgba[p + 1] = 0
+        fb.rgba[p + 2] = 0
+        p += 4
+    }
+
+    let safe_zoom = if zoom == zoom { clamp_f64(zoom, 0.15, 8.0) } else { 1.0 }
+    let scale = 0.15 * safe_zoom
+    let cx: f64 = 160.0
+    let cy: f64 = 84.0
+    let show_all = mode >= 2
+
+    // 2. Draw map linedefs with authentic vanilla DOOM color coding
+    let n_lines = map.linedefs.len()
+    for i in 0..n_lines {
+        let ld = map.linedefs[i]
+        let is_dontdraw = (ld.flags & AM_ML_DONTDRAW) != 0
+        if !show_all && is_dontdraw {
+            continue
+        }
+        let is_mapped = (i < mapped_linedefs.len() && mapped_linedefs[i] != 0)
+            || (ld.flags & AM_ML_MAPPED) != 0
+        if !show_all && !is_mapped && !has_allmap {
+            continue
+        }
+
+        let v1_idx = ld.v1.to_u64()
+        let v2_idx = ld.v2.to_u64()
+        if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
+            continue
+        }
+        let x1 = cx + (map.vertices[v1_idx].x.to_f64() - px) * scale
+        let y1 = cy - (map.vertices[v1_idx].y.to_f64() - py) * scale
+        let x2 = cx + (map.vertices[v2_idx].x.to_f64() - px) * scale
+        let y2 = cy - (map.vertices[v2_idx].y.to_f64() - py) * scale
+
+        let is_secret = (ld.flags & AM_ML_SECRET) != 0
+        let is_two_sided = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
+
+        let r: u8 = 0
+        let g: u8 = 0
+        let b: u8 = 0
+        let draw_line = true
+
+        if !is_mapped && !show_all {
+            // Computer Area Map unvisited line -> gray
+            r = 112
+            g = 112
+            b = 112
+        } else if !is_two_sided || (is_secret && !show_all) {
+            // 1-sided solid wall or secret door -> red
+            r = 216
+            g = 44
+            b = 44
+        } else {
+            // 2-sided linedef: compare front and back sector floor/ceiling heights
+            let f_floor: f64 = 0.0
+            let f_ceil: f64 = 128.0
+            let b_floor: f64 = 0.0
+            let b_ceil: f64 = 128.0
+            if ld.right_sidedef != 65535 && ld.right_sidedef.to_u64() < map.sidedefs.len() {
+                let f_sec = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_u64()
+                f_floor = am_sector_floor(map, heights, f_sec)
+                f_ceil = am_sector_ceil(map, heights, f_sec)
+            }
+            let b_sec = map.sidedefs[ld.left_sidedef.to_u64()].sector.to_u64()
+            b_floor = am_sector_floor(map, heights, b_sec)
+            b_ceil = am_sector_ceil(map, heights, b_sec)
+
+            if f_floor != b_floor {
+                // Floor height step -> brown
+                r = 176
+                g = 116
+                b = 68
+            } else if f_ceil != b_ceil {
+                // Ceiling height step (doors, overhangs) -> yellow
+                r = 236
+                g = 212
+                b = 60
+            } else if show_all {
+                // IDDT cheat shows flat 2-sided trigger/light lines in muted gray
+                r = 96
+                g = 96
+                b = 96
+            } else {
+                draw_line = false
+            }
+        }
+
+        if draw_line {
+            am_draw_clipped_line(x1, y1, x2, y2, r, g, b, mut fb)
+        }
+    }
+
+    // 3. IDDT mode 3: draw live thing triangles (red for monsters, green for pickups/other)
+    if mode >= 3 {
+        let tri_r = clamp_f64(14.0 * scale, 2.5, 6.0)
+        for spr in sprites {
+            if !(spr.x == spr.x) || !(spr.y == spr.y) {
+                continue
+            }
+            let sx = cx + (spr.x - px) * scale
+            let sy = cy - (spr.y - py) * scale
+            if sx < -12.0 || sx > 332.0 || sy < -12.0 || sy > 180.0 {
+                continue
+            }
+            let is_enemy = is_monster_sprite_name(spr.sprite_name) || spr.fuzzy
+            let tr: u8 = if is_enemy { 228 } else { 56 }
+            let tg: u8 = if is_enemy { 72 } else { 216 }
+            let tb: u8 = if is_enemy { 56 } else { 56 }
+            let tx0 = sx
+            let ty0 = sy - tri_r
+            let tx1 = sx - tri_r * 0.866
+            let ty1 = sy + tri_r * 0.5
+            let tx2 = sx + tri_r * 0.866
+            let ty2 = sy + tri_r * 0.5
+            am_draw_clipped_line(tx0, ty0, tx1, ty1, tr, tg, tb, mut fb)
+            am_draw_clipped_line(tx1, ty1, tx2, ty2, tr, tg, tb, mut fb)
+            am_draw_clipped_line(tx2, ty2, tx0, ty0, tr, tg, tb, mut fb)
+        }
+    }
+
+    // 4. White player arrow centered at (cx, cy) and rotated to player facing angle
+    draw_player_arrow(cx, cy, angle, mut fb)
+}
+
+priv fn draw_player_arrow(cx: f64, cy: f64, angle: f64, mut fb: Framebuffer) -> () {
+    let cos_a = det_cos(angle)
+    let sin_a = det_sin(angle)
+    let len: f64 = 7.0
+
+    // Classic DOOM player arrow vertices in local player coords (forward = +X, left = +Y)
+    // Shaft: tail (-0.85) -> nose (+1.0)
+    let (tail_x, tail_y) = am_rot_pt(cx, cy, -0.85 * len, 0.0, cos_a, sin_a)
+    let (nose_x, nose_y) = am_rot_pt(cx, cy, 1.0 * len, 0.0, cos_a, sin_a)
+    // Arrowhead barbs
+    let (barb_lx, barb_ly) = am_rot_pt(cx, cy, 0.35 * len, 0.45 * len, cos_a, sin_a)
+    let (barb_rx, barb_ry) = am_rot_pt(cx, cy, 0.35 * len, -0.45 * len, cos_a, sin_a)
+    // Tail fletching notch
+    let (flet_lx, flet_ly) = am_rot_pt(cx, cy, -1.05 * len, 0.35 * len, cos_a, sin_a)
+    let (flet_rx, flet_ry) = am_rot_pt(cx, cy, -1.05 * len, -0.35 * len, cos_a, sin_a)
+
+    am_draw_clipped_line(tail_x, tail_y, nose_x, nose_y, 255, 255, 255, mut fb)
+    am_draw_clipped_line(nose_x, nose_y, barb_lx, barb_ly, 255, 255, 255, mut fb)
+    am_draw_clipped_line(nose_x, nose_y, barb_rx, barb_ry, 255, 255, 255, mut fb)
+    am_draw_clipped_line(tail_x, tail_y, flet_lx, flet_ly, 255, 255, 255, mut fb)
+    am_draw_clipped_line(tail_x, tail_y, flet_rx, flet_ry, 255, 255, 255, mut fb)
+}
+
+priv fn am_rot_pt(cx: f64, cy: f64, lx: f64, ly: f64, cos_a: f64, sin_a: f64) -> (f64, f64) {
+    let wx = lx * cos_a - ly * sin_a
+    let wy = lx * sin_a + ly * cos_a
+    (cx + wx, cy - wy)
+}
+
+priv fn am_sector_floor(map: MapData, heights: SectorHeights, sec: u64) -> f64 {
+    if sec < heights.floors.len() {
+        return heights.floors[sec]
+    }
+    if sec < map.sectors.len() {
+        return map.sectors[sec].floor_height.to_f64()
+    }
+    0.0
+}
+
+priv fn am_sector_ceil(map: MapData, heights: SectorHeights, sec: u64) -> f64 {
+    if sec < heights.ceils.len() {
+        return heights.ceils[sec]
+    }
+    if sec < map.sectors.len() {
+        return map.sectors[sec].ceiling_height.to_f64()
+    }
+    128.0
+}
+
+priv fn is_monster_sprite_name(name: str) -> bool {
+    if name.len() < 4 {
+        return false
+    }
+    let p = name[0..4]
+    p == "POSS"
+        || p == "SPOS"
+        || p == "TROO"
+        || p == "SARG"
+        || p == "HEAD"
+        || p == "BOSS"
+        || p == "SKUL"
+        || p == "CPOS"
+        || p == "CYBR"
+        || p == "SPID"
+        || p == "PAIN"
+        || p == "VILE"
+        || p == "BSPI"
+        || p == "FATT"
+        || p == "SSWV"
+}
+
+priv fn am_outcode(x: f64, y: f64) -> u8 {
+    let code: u8 = 0
+    if x < 0.0 {
+        code = code | CLIP_LEFT
+    } else if x > 319.0 {
+        code = code | CLIP_RIGHT
+    }
+    if y < 0.0 {
+        code = code | CLIP_TOP
+    } else if y > 167.0 {
+        code = code | CLIP_BOTTOM
+    }
+    code
+}
+
+/// Cohen-Sutherland viewport clipping (`[0..319] x [0..167]`) + integer Bresenham line rasterizer.
+priv fn am_draw_clipped_line(
+    x0_in: f64,
+    y0_in: f64,
+    x1_in: f64,
+    y1_in: f64,
+    r: u8,
+    g: u8,
+    b: u8,
+    mut fb: Framebuffer
+) -> () {
+    let x0 = x0_in
+    let y0 = y0_in
+    let x1 = x1_in
+    let y1 = y1_in
+    if !(x0 == x0) || !(y0 == y0) || !(x1 == x1) || !(y1 == y1) {
+        return
+    }
+    let c0 = am_outcode(x0, y0)
+    let c1 = am_outcode(x1, y1)
+    let accepted = false
+
+    for _ in 0..8 {
+        if (c0 | c1) == 0 {
+            accepted = true
+            break
+        }
+        if (c0 & c1) != 0 {
+            break
+        }
+        let out_c = if c0 != 0 { c0 } else { c1 }
+        let nx: f64 = 0.0
+        let ny: f64 = 0.0
+        let dx = x1 - x0
+        let dy = y1 - y0
+        if (out_c & CLIP_TOP) != 0 {
+            if abs_f64(dy) < 0.000001 { break }
+            nx = x0 + dx * (0.0 - y0) / dy
+            ny = 0.0
+        } else if (out_c & CLIP_BOTTOM) != 0 {
+            if abs_f64(dy) < 0.000001 { break }
+            nx = x0 + dx * (167.0 - y0) / dy
+            ny = 167.0
+        } else if (out_c & CLIP_RIGHT) != 0 {
+            if abs_f64(dx) < 0.000001 { break }
+            ny = y0 + dy * (319.0 - x0) / dx
+            nx = 319.0
+        } else {
+            if abs_f64(dx) < 0.000001 { break }
+            ny = y0 + dy * (0.0 - x0) / dx
+            nx = 0.0
+        }
+        if out_c == c0 {
+            x0 = nx
+            y0 = ny
+            c0 = am_outcode(x0, y0)
+        } else {
+            x1 = nx
+            y1 = ny
+            c1 = am_outcode(x1, y1)
+        }
+    }
+
+    if !accepted {
+        return
+    }
+
+    let ix0 = clamp_i64(floor_i64(x0 + 0.5), 0, 319)
+    let iy0 = clamp_i64(floor_i64(y0 + 0.5), 0, 167)
+    let ix1 = clamp_i64(floor_i64(x1 + 0.5), 0, 319)
+    let iy1 = clamp_i64(floor_i64(y1 + 0.5), 0, 167)
+
+    let dx = if ix1 >= ix0 { ix1 - ix0 } else { ix0 - ix1 }
+    let dy = if iy1 >= iy0 { iy1 - iy0 } else { iy0 - iy1 }
+    let sx: i64 = if ix0 < ix1 { 1 } else { -1 }
+    let sy: i64 = if iy0 < iy1 { 1 } else { -1 }
+    let err = dx - dy
+    let x = ix0
+    let y = iy0
+
+    for _ in 0..640 {
+        let p = (y.to_u64() * SCREEN_W + x.to_u64()) * 4
+        fb.rgba[p] = r
+        fb.rgba[p + 1] = g
+        fb.rgba[p + 2] = b
+        if x == ix1 && y == iy1 {
+            break
+        }
+        let e2 = err * 2
+        if e2 > -dy {
+            err = err - dy
+            x = x + sx
+        }
+        if e2 < dx {
+            err = err + dx
+            y = y + sy
+        }
+    }
+}

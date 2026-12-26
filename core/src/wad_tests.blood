@@ -429,3 +429,121 @@ test "flat with same name after patch does not corrupt TEXTURE1 and read_le guar
     assert read_u32_le(tiny, 0) == 0
     assert read_u32_le(tiny, 100) == 0
 }
+
+priv fn build_synthetic_pwad(entries: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let wad = std.bytes.Bytes.new()
+    wad.push_str("PWAD")
+    let num_lumps = entries.len().to_u32()
+    let data_len: u32 = 0
+    for e in entries {
+        data_len += e.1.len().to_u32()
+    }
+    let dir_off: u32 = 12 + data_len
+    wad.push_u32_le(num_lumps)
+    wad.push_u32_le(dir_off)
+    for e in entries {
+        wad.push_bytes(e.1)
+    }
+    let cur_off: u32 = 12
+    for e in entries {
+        let sz = e.1.len().to_u32()
+        wad.push_u32_le(cur_off)
+        wad.push_u32_le(sz)
+        for i in 0..8 {
+            if i < e.0.len() { wad.push_byte(e.0.byte(i)) } else { wad.push_byte(0) }
+        }
+        cur_off += sz
+    }
+    std.bytes.Bytes.into_vec(move wad)
+}
+
+test "WadFile find_lump last-wins and merge_pwad overrides base IWAD lumps and maps" {
+    let base_entries: Vec<(str, Vec<u8>)> = [
+        ("TESTLUMP", [1, 2, 3, 4]),
+        ("F_START", []),
+        ("FLOOR0_1", Vec.filled<u8>(4096, 11)),
+        ("F_END", []),
+        ("E1M1", []), ("THINGS", [1, 0]), ("LINEDEFS", [])
+    ]
+    let base_wad = parse_wad(build_synthetic_wad(base_entries))?
+    let .Some(idx0) = base_wad.find_lump("TESTLUMP") else { assert false; return }
+    let (s0, _) = base_wad.lump_bytes_range(idx0)
+    assert base_wad.bytes[s0] == 1
+
+    let pwad_entries: Vec<(str, Vec<u8>)> = [
+        ("TESTLUMP", [99, 88, 77, 66]),
+        ("FF_START", []),
+        ("FLOOR0_1", Vec.filled<u8>(4096, 222)),
+        ("FF_END", []),
+        ("E1M1", []), ("THINGS", [9, 0]), ("LINEDEFS", [])
+    ]
+    let merged = base_wad.merge_pwad(build_synthetic_pwad(pwad_entries))?
+    assert merged.is_iwad
+
+    // Last-wins find_lump returns the PWAD override
+    let .Some(idx1) = merged.find_lump("TESTLUMP") else { assert false; return }
+    assert idx1 > idx0
+    let (s1, _) = merged.lump_bytes_range(idx1)
+    assert merged.bytes[s1] == 99
+
+    // Last-wins find_map returns the PWAD map override
+    let .Some(m_idx) = merged.find_map("E1M1") else { assert false; return }
+    let (ts, _) = merged.lump_bytes_range(m_idx + 1)
+    assert merged.bytes[ts] == 9
+
+    // AssetStore flat override from PWAD FF_START..FF_END wins over IWAD flat
+    let assets = AssetStore.from_wad(merged)
+    let .Some(fid) = assets.find_flat("FLOOR0_1") else { assert false; return }
+    assert assets.flats[fid].pixel(0, 0) == 222
+}
+
+test "secret map progression find_secret_next_map and secret return routes in find_next_map" {
+    let entries: Vec<(str, Vec<u8>)> = [
+        ("E1M3", []), ("THINGS", []), ("LINEDEFS", []),
+        ("E1M4", []), ("THINGS", []), ("LINEDEFS", []),
+        ("E1M9", []), ("THINGS", []), ("LINEDEFS", []),
+        ("E2M5", []), ("THINGS", []), ("LINEDEFS", []),
+        ("E2M6", []), ("THINGS", []), ("LINEDEFS", []),
+        ("E2M9", []), ("THINGS", []), ("LINEDEFS", []),
+        ("E3M6", []), ("THINGS", []), ("LINEDEFS", []),
+        ("E3M7", []), ("THINGS", []), ("LINEDEFS", []),
+        ("E3M9", []), ("THINGS", []), ("LINEDEFS", []),
+        ("E4M2", []), ("THINGS", []), ("LINEDEFS", []),
+        ("E4M3", []), ("THINGS", []), ("LINEDEFS", []),
+        ("E4M9", []), ("THINGS", []), ("LINEDEFS", []),
+        ("MAP15", []), ("THINGS", []), ("LINEDEFS", []),
+        ("MAP16", []), ("THINGS", []), ("LINEDEFS", []),
+        ("MAP31", []), ("THINGS", []), ("LINEDEFS", []),
+        ("MAP32", []), ("THINGS", []), ("LINEDEFS", [])
+    ]
+    let wad = parse_wad(build_synthetic_wad(entries))?
+
+    // Secret exits
+    let .Some(s1) = wad.find_secret_next_map("E1M3") else { assert false; return }
+    assert wad.lumps[s1].name == "E1M9"
+    let .Some(s2) = wad.find_secret_next_map("E2M5") else { assert false; return }
+    assert wad.lumps[s2].name == "E2M9"
+    let .Some(s3) = wad.find_secret_next_map("E3M6") else { assert false; return }
+    assert wad.lumps[s3].name == "E3M9"
+    let .Some(s4) = wad.find_secret_next_map("E4M2") else { assert false; return }
+    assert wad.lumps[s4].name == "E4M9"
+    let .Some(s15) = wad.find_secret_next_map("MAP15") else { assert false; return }
+    assert wad.lumps[s15].name == "MAP31"
+    let .Some(s31) = wad.find_secret_next_map("MAP31") else { assert false; return }
+    assert wad.lumps[s31].name == "MAP32"
+    assert wad.find_secret_next_map("E1M1") is .None
+
+    // Secret return routes via find_next_map
+    let .Some(r1) = wad.find_next_map("E1M9") else { assert false; return }
+    assert wad.lumps[r1].name == "E1M4"
+    let .Some(r2) = wad.find_next_map("E2M9") else { assert false; return }
+    assert wad.lumps[r2].name == "E2M6"
+    let .Some(r3) = wad.find_next_map("E3M9") else { assert false; return }
+    assert wad.lumps[r3].name == "E3M7"
+    let .Some(r4) = wad.find_next_map("E4M9") else { assert false; return }
+    assert wad.lumps[r4].name == "E4M3"
+    let .Some(r31) = wad.find_next_map("MAP31") else { assert false; return }
+    assert wad.lumps[r31].name == "MAP16"
+    let .Some(r32) = wad.find_next_map("MAP32") else { assert false; return }
+    assert wad.lumps[r32].name == "MAP16"
+}

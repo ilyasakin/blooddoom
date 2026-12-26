@@ -758,7 +758,10 @@ priv fn load_texture_lump(
         }
 
         let tex_id = textures.len()
-        tex_index.insert(name.clone(), tex_id)
+        // Match vanilla R_CheckTextureNumForName: first occurrence within TEXTURE1/TEXTURE2 wins
+        if !tex_index.contains(name) {
+            tex_index.insert(name.clone(), tex_id)
+        }
         textures.push(Texture {
             name
             width

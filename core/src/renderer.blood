@@ -82,6 +82,7 @@ pub struct RenderSprite {
     sprite_name: str
     flip: bool
     light_override: i16
+    fuzzy: bool = false
 }
 
 /// First-person weapon overlay state.
@@ -90,11 +91,12 @@ pub struct RenderWeapon {
     bob_x: f64
     bob_y: f64
     flash_sprite: str
+    player_fuzzy: bool = false
 }
 
 /// Status bar and screen flash HUD state.
 /// `owned_weapons` matches `player.weapons_owned` (`1 << 1` = fist, `1 << 2` = pistol,
-/// `1 << 3` = shotgun, `1 << 4` = chaingun, etc.).
+/// `1 << 3` = shotgun, `1 << 4` = chaingun, `1 << 5` = rocket, `1 << 6` = plasma, `1 << 7` = BFG).
 pub struct RenderHud {
     health: i32
     armor: i32
@@ -118,6 +120,17 @@ pub struct RenderHud {
     tick: u64 = 0
     alive: bool = true
     show_crosshair: bool = false
+    extra_light: i16 = 0
+    radsuit_timer: u16 = 0
+    berserk_flash: u8 = 0
+    fixed_colormap: u8 = 0
+    damage_count: u8 = 0
+    bonus_count: u8 = 0
+    face_mode: u8 = 0
+    message: str = ""
+    automap_mode: u8 = 0
+    automap_zoom: f64 = 1.0
+    has_allmap: bool = false
 }
 
 priv struct DrawSeg {
@@ -145,6 +158,7 @@ priv struct VisSprite {
     world_z: f64
     flip: bool
     light_level: i64
+    fuzzy: bool
 }
 
 @derive(Copy)
@@ -173,7 +187,10 @@ priv struct HudPatchCache {
     stf_tl: Vec<i32>
     stf_ouch: Vec<i32>
     stf_evl: Vec<i32>
+    stf_kill: Vec<i32>
+    stf_god: i32
     stf_dead: i32
+    stcfn: Vec<i32>
 }
 
 priv struct ViewCtx {
@@ -190,6 +207,9 @@ priv struct ViewCtx {
     has_colormap: bool
     sky_tex_id: i32
     anim_step: u64
+    tick: u64
+    extra_light: i64
+    fixed_colormap: u8
 }
 
 /// Reusable pre-allocated renderer scratch state (zero steady-state per-frame heap allocations).
@@ -203,6 +223,11 @@ pub struct RenderScratch {
     row_scale: Vec<f64>
     col_ray_wx: Vec<f64>
     col_ray_wy: Vec<f64>
+    scalelight: Vec<u8>
+    zlight: Vec<u8>
+    fuzz_offsets: Vec<i64>
+    fuzz_pos: u64
+    fuzz_scale: u64
     bsp_stack: Vec<u16>
     drawsegs: Vec<DrawSeg>
     clip_pool_top: Vec<i64>
@@ -235,6 +260,8 @@ pub struct RenderScratch {
     map_assets: MapAssets
     seg_lengths: Vec<f64>
     hud_cache: HudPatchCache
+    mapped_linedefs: Vec<u8>
+    mapped_restored: bool
 }
 
 priv fn empty_hud_cache() -> HudPatchCache {
@@ -246,13 +273,16 @@ priv fn empty_hud_cache() -> HudPatchCache {
         sttnum: Vec.filled<i32>(10, -1)
         stysnum: Vec.filled<i32>(10, -1)
         stgnum: Vec.filled<i32>(10, -1)
-        stkeys: Vec.filled<i32>(3, -1)
+        stkeys: Vec.filled<i32>(6, -1)
         stf_st: Vec.filled<i32>(15, -1)
         stf_tr: Vec.filled<i32>(5, -1)
         stf_tl: Vec.filled<i32>(5, -1)
         stf_ouch: Vec.filled<i32>(5, -1)
         stf_evl: Vec.filled<i32>(5, -1)
+        stf_kill: Vec.filled<i32>(5, -1)
+        stf_god: -1
         stf_dead: -1
+        stcfn: Vec.filled<i32>(64, -1)
     }
 }
 
@@ -272,6 +302,37 @@ pub fn RenderScratch.new() -> RenderScratch {
         row_scale.push(PROJ_Y / safe_dy)
     }
 
+    // Vanilla DOOM inverse-Z scalelight[16][48] and zlight[16][128] (r_main.c:525-562)
+    let scalelight = Vec.filled<u8>(16 * 48, 0)
+    for band in 0..16 {
+        let startmap = (15 - band.to_i64()) * 4
+        for j in 0..48 {
+            let level = clamp_i64(startmap - (j.to_i64() / 2), 0, 31)
+            scalelight[band * 48 + j] = level.to_u8()
+        }
+    }
+
+    let zlight = Vec.filled<u8>(16 * 128, 0)
+    for band in 0..16 {
+        let startmap = (15 - band.to_i64()) * 4
+        for j in 0..128 {
+            let scale_val = 160 / (j.to_i64() + 1)
+            let level = clamp_i64(startmap - (scale_val / 2), 0, 31)
+            zlight[band * 128 + j] = level.to_u8()
+        }
+    }
+
+    // Authentic 50-entry vanilla DOOM fuzzoffset table (r_draw.c:248) in +/-1 scanline units
+    let fuzz_offsets: Vec<i64> = [
+        1, -1, 1, -1, 1, 1, -1,
+        1, 1, -1, 1, 1, 1, -1,
+        1, 1, 1, -1, -1, -1, -1,
+        1, -1, -1, 1, 1, 1, 1, -1,
+        1, -1, 1, 1, -1, -1, 1,
+        1, -1, -1, -1, -1, 1, 1,
+        1, 1, -1, 1, 1, -1, 1
+    ]
+
     let zero_rgb = Rgb { r: 0, g: 0, b: 0 }
     let init_vp_slots: u64 = 64
     RenderScratch {
@@ -284,6 +345,11 @@ pub fn RenderScratch.new() -> RenderScratch {
         row_scale
         col_ray_wx: Vec.filled<f64>(SCREEN_W, 0.0)
         col_ray_wy: Vec.filled<f64>(SCREEN_W, 0.0)
+        scalelight
+        zlight
+        fuzz_offsets
+        fuzz_pos: 0
+        fuzz_scale: 192
         bsp_stack: Vec.with_capacity<u16>(256)
         drawsegs: Vec.with_capacity<DrawSeg>(256)
         clip_pool_top: Vec.with_capacity<i64>(8192)
@@ -316,6 +382,8 @@ pub fn RenderScratch.new() -> RenderScratch {
         map_assets: MapAssets { sidedef_tex: [], sector_flats: [], sky_tex: -1 }
         seg_lengths: []
         hud_cache: empty_hud_cache()
+        mapped_linedefs: []
+        mapped_restored: false
     }
 }
 
@@ -323,6 +391,25 @@ pub fn RenderScratch.new() -> RenderScratch {
 pub fn RenderScratch.invalidate_map_assets(mut s: RenderScratch) -> () {
     s.has_map_assets = false
     s.pal_cache_valid = false
+}
+
+/// Returns a snapshot of which linedefs have been seen in the 3D view (for automap & save/load).
+pub fn RenderScratch.get_mapped_linedefs(s: RenderScratch) -> Vec<u8> {
+    s.mapped_linedefs.clone()
+}
+
+/// Restores previously serialized automap visited-linedef flags (for save/load).
+pub fn RenderScratch.set_mapped_linedefs(mut s: RenderScratch, mapped: Vec<u8>) -> () {
+    s.mapped_linedefs = mapped.clone()
+    s.mapped_restored = true
+}
+
+/// Clears all visited automap linedef flags (e.g. on map restart).
+pub fn RenderScratch.clear_mapped_linedefs(mut s: RenderScratch) -> () {
+    for elem in mut s.mapped_linedefs {
+        elem = 0
+    }
+    s.mapped_restored = false
 }
 
 /// Legacy single-call renderer entry point (delegates to true BSP `render_frame_full`).
@@ -403,12 +490,13 @@ pub fn render_frame_ex(
         return
     }
 
-    // 1. Refresh cached per-map texture/flat IDs, seg lengths, and HUD patch IDs only when map/assets change
-    if !scratch.has_map_assets
+    // 1. Refresh cached per-map texture/flat IDs, seg lengths, mapped_linedefs, and HUD patch IDs only when map/assets change
+    let map_changed = !scratch.has_map_assets
         || scratch.cached_map_name != map.name
         || scratch.cached_sidedefs != map.sidedefs.len()
         || scratch.cached_sectors != map.sectors.len()
         || scratch.cached_segs != map.segs.len()
+    if map_changed
         || scratch.cached_textures != assets.textures.len()
         || scratch.cached_flats != assets.flats.len()
         || scratch.cached_patches != assets.patches.len()
@@ -416,6 +504,14 @@ pub fn render_frame_ex(
         scratch.map_assets = assets.resolve_map(map)
         scratch.seg_lengths = precompute_seg_lengths(map)
         scratch.hud_cache = build_hud_cache(assets)
+        if map_changed {
+            if scratch.mapped_restored && scratch.mapped_linedefs.len() == map.linedefs.len() {
+                scratch.mapped_restored = false
+            } else {
+                scratch.mapped_linedefs = Vec.filled<u8>(map.linedefs.len(), 0)
+                scratch.mapped_restored = false
+            }
+        }
         scratch.has_map_assets = true
         scratch.cached_map_name = map.name.clone()
         scratch.cached_sidedefs = map.sidedefs.len()
@@ -425,18 +521,50 @@ pub fn render_frame_ex(
         scratch.cached_flats = assets.flats.len()
         scratch.cached_patches = assets.patches.len()
         scratch.pal_cache_valid = false
+    } else if scratch.mapped_linedefs.len() != map.linedefs.len() {
+        scratch.mapped_linedefs = Vec.filled<u8>(map.linedefs.len(), 0)
+        scratch.mapped_restored = false
     }
 
     // 2. Prepare cached packed RGB LUTs (`shaded_rgb`, `active_rgb`, `hud_rgb`)
-    let pal_idx: u64 = if hud.pain_timer > 0 {
+    // Authentic vanilla DOOM PLAYPAL selection (st_stuff.c:722-770):
+    // 1..8 pain/berserk, 9..12 bonus pickup, 13 radsuit (solid > 128 tics, blink & 8 below)
+    let red_cnt = max_i64(hud.damage_count.to_i64(), hud.berserk_flash.to_i64())
+    let pal_idx: u64 = if red_cnt > 0 {
+        clamp_i64((red_cnt + 7) >> 3, 1, 8).to_u64()
+    } else if hud.pain_timer > 0 {
         clamp_i64(1 + (hud.pain_timer.to_i64() + 1) / 3, 1, 8).to_u64()
+    } else if hud.bonus_count > 0 {
+        clamp_i64(8 + ((hud.bonus_count.to_i64() + 7) >> 3), 9, 12).to_u64()
     } else if hud.pickup_timer > 0 {
         clamp_i64(9 + (hud.pickup_timer.to_i64() + 1) / 3, 9, 12).to_u64()
+    } else if hud.radsuit_timer > 128 || (hud.radsuit_timer & 8) != 0 {
+        13
     } else {
         0
     }
     let has_cm = assets.has_colormap && assets.colormaps.len() >= 8192
     let used_pal_flash = ensure_palettes(map, assets, pal_idx, has_cm, mut scratch)
+    // Deterministic per-tick fuzz starting index (100% Native == Wasm & scratch-reuse safe)
+    scratch.fuzz_pos = (hud.tick * 7) % 50
+
+    // Overhead Vector Automap mode: bypass 3D BSP and draw crisp vector automap + HUD message + STBAR
+    if hud.automap_mode > 0 {
+        draw_automap(
+            map, heights, px, py, angle,
+            scratch.mapped_linedefs, sprites,
+            hud.automap_mode, hud.automap_zoom, hud.has_allmap,
+            mut fb
+        )
+        if !hud.message.is_empty() {
+            draw_hud_message(assets, hud.message, scratch.hud_cache, scratch.active_rgb, mut fb)
+        }
+        draw_status_bar(assets, hud, scratch.hud_cache, scratch.active_rgb, mut fb)
+        if !used_pal_flash && pal_idx > 0 {
+            apply_rgb_flash_tint(pal_idx, mut fb)
+        }
+        return
+    }
 
     // 3. Reset per-column clip buffers, visplanes, & precompute per-column world ray vectors
     let fwd_x = det_cos(angle)
@@ -474,6 +602,9 @@ pub fn render_frame_ex(
         has_colormap: has_cm
         sky_tex_id: scratch.map_assets.sky_tex
         anim_step: hud.tick >> 3
+        tick: hud.tick
+        extra_light: hud.extra_light.to_i64()
+        fixed_colormap: hud.fixed_colormap
     }
 
     // 4. Front-to-back DOOM BSP traversal (with frustum + solid_col occlusion + open_cols early-out)
@@ -545,20 +676,25 @@ pub fn render_frame_ex(
         .Some(sec) => get_sec_light(map, heights, sector_lights, sec)
         .None => 192
     }
-    draw_weapon_overlay(assets, weapon, player_light, scratch.shaded_rgb, mut fb)
+    draw_weapon_overlay(assets, weapon, player_light, ctx, mut scratch, mut fb)
 
     // 7. Optional center crosshair (default OFF for authentic 1993 DOOM)
     if hud.show_crosshair {
         draw_crosshair(mut fb)
     }
 
-    // 8. Fallback RGB pain/pickup tint if PLAYPAL lacked multi-palette tables (e.g. demo WAD)
-    if !used_pal_flash && (hud.pain_timer > 0 || hud.pickup_timer > 0) {
-        apply_rgb_flash_tint(hud.pain_timer, hud.pickup_timer, mut fb)
+    // 8. Top-left HU_stuff HUD message (`STCFN*` font patches or crisp pixel-font fallback)
+    if !hud.message.is_empty() {
+        draw_hud_message(assets, hud.message, scratch.hud_cache, scratch.active_rgb, mut fb)
     }
 
-    // 9. Complete 1:1 DOOM Status Bar (y = 168..200)
-    draw_status_bar(assets, hud, scratch.hud_cache, scratch.hud_rgb, mut fb)
+    // 9. Complete 1:1 DOOM Status Bar (y = 168..200) — tinted by active PLAYPAL just like vanilla I_SetPalette!
+    draw_status_bar(assets, hud, scratch.hud_cache, scratch.active_rgb, mut fb)
+
+    // 10. Fallback RGB palette tint across entire 320x200 screen if PLAYPAL lacked multi-palette tables (e.g. demo WAD)
+    if !used_pal_flash && pal_idx > 0 {
+        apply_rgb_flash_tint(pal_idx, mut fb)
+    }
 }
 
 priv fn precompute_seg_lengths(map: MapData) -> Vec<f64> {
@@ -585,6 +721,15 @@ priv fn find_patch_i32(assets: AssetStore, name: str) -> i32 {
     }
 }
 
+priv fn format_stcfn_name(code: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_str("STCFN")
+    out.push_byte('0' + ((code / 100) % 10).to_u8())
+    out.push_byte('0' + ((code / 10) % 10).to_u8())
+    out.push_byte('0' + (code % 10).to_u8())
+    out.to_str() ?? ""
+}
+
 priv fn build_hud_cache(assets: AssetStore) -> HudPatchCache {
     let sttnum = Vec.filled<i32>(10, -1)
     let stysnum = Vec.filled<i32>(10, -1)
@@ -594,16 +739,17 @@ priv fn build_hud_cache(assets: AssetStore) -> HudPatchCache {
         stysnum[d] = find_patch_i32(assets, "STYSNUM$d")
         stgnum[d] = find_patch_i32(assets, "STGNUM$d")
     }
-    let stkeys = Vec.filled<i32>(3, -1)
-    stkeys[0] = find_patch_i32(assets, "STKEYS0")
-    stkeys[1] = find_patch_i32(assets, "STKEYS1")
-    stkeys[2] = find_patch_i32(assets, "STKEYS2")
+    let stkeys = Vec.filled<i32>(6, -1)
+    for k in 0..6 {
+        stkeys[k] = find_patch_i32(assets, "STKEYS$k")
+    }
 
     let stf_st = Vec.filled<i32>(15, -1)
     let stf_tr = Vec.filled<i32>(5, -1)
     let stf_tl = Vec.filled<i32>(5, -1)
     let stf_ouch = Vec.filled<i32>(5, -1)
     let stf_evl = Vec.filled<i32>(5, -1)
+    let stf_kill = Vec.filled<i32>(5, -1)
     for b in 0..5 {
         stf_st[b * 3] = find_patch_i32(assets, "STFST${b}0")
         stf_st[b * 3 + 1] = find_patch_i32(assets, "STFST${b}1")
@@ -612,6 +758,13 @@ priv fn build_hud_cache(assets: AssetStore) -> HudPatchCache {
         stf_tl[b] = find_patch_i32(assets, "STFTL${b}0")
         stf_ouch[b] = find_patch_i32(assets, "STFOUCH$b")
         stf_evl[b] = find_patch_i32(assets, "STFEVL$b")
+        stf_kill[b] = find_patch_i32(assets, "STFKILL$b")
+    }
+
+    // Cache STCFN033..STCFN095 font patches once (0 Map lookups per frame!)
+    let stcfn = Vec.filled<i32>(64, -1)
+    for code in 33..=95 {
+        stcfn[code - 33] = find_patch_i32(assets, format_stcfn_name(code))
     }
 
     HudPatchCache {
@@ -628,7 +781,10 @@ priv fn build_hud_cache(assets: AssetStore) -> HudPatchCache {
         stf_tl
         stf_ouch
         stf_evl
+        stf_kill
+        stf_god: find_patch_i32(assets, "STFGOD0")
         stf_dead: find_patch_i32(assets, "STFDEAD0")
+        stcfn
     }
 }
 
@@ -726,11 +882,40 @@ priv fn ensure_palettes(map: MapData, assets: AssetStore, pal_idx: u64, has_cm: 
     } else {
         for row in 0..34 {
             let base = row << 8
-            for c in 0..256 {
-                scratch.shaded_rgb[base + c] = scratch.active_rgb[c]
+            if row == 32 {
+                // Fallback Invulnerability inverse-grayscale row when WAD has no COLORMAP
+                for c in 0..256 {
+                    let p = scratch.active_pal[c]
+                    let lum = (p.r.to_u64() * 77 + p.g.to_u64() * 150 + p.b.to_u64() * 29) >> 8
+                    let inv = (255 - lum).to_u8()
+                    scratch.shaded_rgb[base + c] = pack_rgb(Rgb { r: inv, g: inv, b: inv })
+                }
+            } else {
+                for c in 0..256 {
+                    scratch.shaded_rgb[base + c] = scratch.active_rgb[c]
+                }
             }
         }
     }
+
+    // Derive exact fuzz darkening scale from COLORMAP row 6 vs active_pal (vanilla R_DrawFuzzColumn)
+    let fuzz_scale: u64 = 192
+    if has_cm && assets.colormaps.len() >= 7 * 256 {
+        let sum_orig: u64 = 0
+        let sum_dark: u64 = 0
+        let cm6 = 6 << 8
+        for c in 0..256 {
+            let orig = scratch.active_pal[c]
+            let lit_idx = assets.colormaps[cm6 + c].to_u64()
+            let dark = scratch.active_pal[lit_idx]
+            sum_orig += orig.r.to_u64() + orig.g.to_u64() + orig.b.to_u64()
+            sum_dark += dark.r.to_u64() + dark.g.to_u64() + dark.b.to_u64()
+        }
+        if sum_orig > 0 && sum_dark < sum_orig {
+            fuzz_scale = clamp_i64(((sum_dark * 256) / sum_orig).to_i64(), 96, 224).to_u64()
+        }
+    }
+    scratch.fuzz_scale = fuzz_scale
 
     scratch.pal_cache_valid = true
     scratch.cached_pal_idx = pal_idx
@@ -856,9 +1041,7 @@ priv fn draw_all_visplanes(
         let off = vp.pool_off
         let min_x = vp.min_x
         let max_x = vp.max_x
-        let fullbright = vp.light_level >= 255
-        let clamped_light = clamp_i64(vp.light_level, 0, 255)
-        let base_dark = (255 - clamped_light) * 26 / 255
+        let zlight_band_off = light_band(vp.light_level, ctx.extra_light) * 128
         let has_real_flat = vp.flat_id >= 0
             && vp.flat_id.to_u64() < assets.flats.len()
             && assets.flats[vp.flat_id.to_u64()].pixels.len() >= 4096
@@ -890,7 +1073,7 @@ priv fn draw_all_visplanes(
                     draw_flat_hspan_tex(
                         assets.flats[vp.flat_id.to_u64()],
                         ctx, t1, sx0, x, height_diff, step_rx, step_ry,
-                        fullbright, base_dark, scratch, mut fb
+                        zlight_band_off, scratch, mut fb
                     )
                 } else {
                     draw_flat_hspan_proc(
@@ -907,7 +1090,7 @@ priv fn draw_all_visplanes(
                     draw_flat_hspan_tex(
                         assets.flats[vp.flat_id.to_u64()],
                         ctx, b1, sx0, x, height_diff, step_rx, step_ry,
-                        fullbright, base_dark, scratch, mut fb
+                        zlight_band_off, scratch, mut fb
                     )
                 } else {
                     draw_flat_hspan_proc(
@@ -943,8 +1126,7 @@ priv fn draw_flat_hspan_tex(
     height_diff: f64,
     step_rx: f64,
     step_ry: f64,
-    fullbright: bool,
-    base_dark: i64,
+    zlight_band_off: u64,
     scratch: RenderScratch,
     mut fb: Framebuffer
 ) -> () {
@@ -952,11 +1134,11 @@ priv fn draw_flat_hspan_tex(
         return
     }
     let dist = height_diff * scratch.row_scale[y]
-    let cm_row = if fullbright {
-        0
+    let cm_row = if ctx.fixed_colormap != 0 {
+        fixed_cm_row(ctx.fixed_colormap)
     } else {
-        let dist_add = min_i64((dist * 0.012).to_i64() - 2, 18)
-        clamp_i64(base_dark + dist_add, 0, 31).to_u64()
+        let z_idx = clamp_i64((dist * 0.0625).to_i64(), 0, 127).to_u64()
+        scratch.zlight[zlight_band_off + z_idx].to_u64()
     }
     let cm_base = cm_row << 8
     let u_fp = f64_to_fixed(ctx.px + dist * scratch.col_ray_wx[x0])
@@ -997,8 +1179,9 @@ priv fn draw_flat_hspan_proc(
         return
     }
     let dist = height_diff * scratch.row_scale[y]
-    let light_scale = clamp_f64(sector_light.to_f64() / 255.0, 0.2, 1.0)
-    let fog = clamp_f64(1.0 - dist / 960.0, 0.16, 1.0)
+    let eff_light = if ctx.fixed_colormap == 1 { 255 } else { clamp_i64(sector_light + ctx.extra_light * 16, 0, 255) }
+    let light_scale = clamp_f64(eff_light.to_f64() / 255.0, 0.2, 1.0)
+    let fog = if ctx.fixed_colormap == 1 { 1.0 } else { clamp_f64(1.0 - dist / 960.0, 0.16, 1.0) }
     let shade = light_scale * fog
     let base_r: f64 = if is_ceil { 64.0 } else if sector_parity == 0 { 88.0 } else { 112.0 }
     let base_g: f64 = if is_ceil { 66.0 } else if sector_parity == 0 { 82.0 } else { 78.0 }
@@ -1013,6 +1196,14 @@ priv fn draw_flat_hspan_proc(
     let r_bd = clamp_u8_i64((base_r * shade * 0.72).to_i64())
     let g_bd = clamp_u8_i64((base_g * shade * 0.72).to_i64())
     let b_bd = clamp_u8_i64((base_b * shade * 0.72).to_i64())
+    if ctx.fixed_colormap == 32 {
+        let inv_hi = (255 - ((r_hi.to_u64() * 77 + g_hi.to_u64() * 150 + b_hi.to_u64() * 29) >> 8)).to_u8()
+        let inv_lo = (255 - ((r_lo.to_u64() * 77 + g_lo.to_u64() * 150 + b_lo.to_u64() * 29) >> 8)).to_u8()
+        let inv_bd = (255 - ((r_bd.to_u64() * 77 + g_bd.to_u64() * 150 + b_bd.to_u64() * 29) >> 8)).to_u8()
+        r_hi = inv_hi; g_hi = inv_hi; b_hi = inv_hi
+        r_lo = inv_lo; g_lo = inv_lo; b_lo = inv_lo
+        r_bd = inv_bd; g_bd = inv_bd; b_bd = inv_bd
+    }
 
     let u_fp = f64_to_fixed(ctx.px + dist * scratch.col_ray_wx[x0])
     let v_fp = f64_to_fixed(-(ctx.py + dist * scratch.col_ray_wy[x0]))
@@ -1109,11 +1300,14 @@ priv fn render_seg(
     let has_back = back_sd_u16 != 65535 && back_sd_u16.to_u64() < map.sidedefs.len()
     let back_sd_idx = if has_back { back_sd_u16.to_u64() } else { 0 }
 
+    // Vanilla DOOM special 48: scrolling wall left (+1 px/tic on right sidedef)
+    let scroll_x = if ld.special == 48 && seg.direction == 0 { ctx.tick.to_f64() } else { 0.0 }
+
     render_wall_segment(
         map, assets, heights, sector_lights, switch_toggled, ctx,
         vx1, vy1, vx2, vy2, seg_len_hint,
-        ld.flags, front_sd_idx, has_back, back_sd_idx,
-        seg.offset.to_f64(),
+        ld_idx, ld.flags, front_sd_idx, has_back, back_sd_idx,
+        seg.offset.to_f64() + scroll_x,
         open_cols_in, mut scratch, mut fb
     )
 }
@@ -1130,6 +1324,7 @@ priv fn render_wall_segment(
     vx2: f64,
     vy2: f64,
     seg_len_hint: f64,
+    ld_idx: u64,
     ld_flags: u16,
     front_sd_idx: u64,
     has_back: bool,
@@ -1241,6 +1436,11 @@ priv fn render_wall_segment(
         return open_cols_in
     }
 
+    // Mark linedef as seen for the overhead automap
+    if ld_idx < scratch.mapped_linedefs.len() {
+        scratch.mapped_linedefs[ld_idx] = 1
+    }
+
     let front_sd = map.sidedefs[front_sd_idx]
     let f_sec_idx = front_sd.sector.to_u64()
     if f_sec_idx >= map.sectors.len() {
@@ -1249,6 +1449,11 @@ priv fn render_wall_segment(
     let f_floor = get_sec_floor(map, heights, f_sec_idx)
     let f_ceil = get_sec_ceil(map, heights, f_sec_idx)
     let f_light = get_sec_light(map, heights, sector_lights, f_sec_idx)
+    // Vanilla DOOM Fake Contrast (r_segs.c:628-631): E-W walls -16, N-S walls +16
+    let fake_contrast: i64 = if vy1 == vy2 { -16 } else if vx1 == vx2 { 16 } else { 0 }
+    let wall_light = f_light + fake_contrast
+    let wall_band_off = light_band(wall_light, ctx.extra_light) * 48
+    let proc_wall_light = if ctx.fixed_colormap == 1 { 255 } else { clamp_i64(wall_light + ctx.extra_light * 16, 0, 255) }
 
     let b_floor = f_floor
     let b_ceil = f_ceil
@@ -1335,7 +1540,7 @@ priv fn render_wall_segment(
 
     let mid_v_anchor = if dont_peg_bot { f_floor + mid_tex_h } else { f_ceil }
     let up_v_anchor = if dont_peg_top { f_ceil } else { b_ceil + up_tex_h }
-    let lo_v_anchor = if dont_peg_bot { f_ceil } else { b_floor }
+    let lo_v_anchor = if dont_peg_bot { eff_f_ceil } else { b_floor }
 
     let open_cols = open_cols_in
     let ceil_h_diff = eff_f_ceil - ctx.eye_z
@@ -1393,10 +1598,10 @@ priv fn render_wall_segment(
                         if col > scratch.visplanes[vi_u].max_x { scratch.visplanes[vi_u].max_x = col }
                     }
                     if y_fceil > cy1 {
-                        draw_flat_col_solid(assets, col, cy1.to_u64(), y_fceil.to_u64(), ceil_flat_id, f_light, sec_parity, true, scratch.shaded_rgb, mut fb)
+                        draw_flat_col_solid(assets, col, cy1.to_u64(), y_fceil.to_u64(), ceil_flat_id, f_light, sec_parity, true, ctx, scratch, mut fb)
                     }
                 } else {
-                    draw_flat_col_solid(assets, col, top_c.to_u64(), y_fceil.to_u64(), ceil_flat_id, f_light, sec_parity, true, scratch.shaded_rgb, mut fb)
+                    draw_flat_col_solid(assets, col, top_c.to_u64(), y_fceil.to_u64(), ceil_flat_id, f_light, sec_parity, true, ctx, scratch, mut fb)
                 }
             }
 
@@ -1419,10 +1624,10 @@ priv fn render_wall_segment(
                         if col > scratch.visplanes[vi_u].max_x { scratch.visplanes[vi_u].max_x = col }
                     }
                     if fy0 > y_ffloor {
-                        draw_flat_col_solid(assets, col, y_ffloor.to_u64(), fy0.to_u64(), floor_flat_id, f_light, sec_parity, false, scratch.shaded_rgb, mut fb)
+                        draw_flat_col_solid(assets, col, y_ffloor.to_u64(), fy0.to_u64(), floor_flat_id, f_light, sec_parity, false, ctx, scratch, mut fb)
                     }
                 } else {
-                    draw_flat_col_solid(assets, col, y_ffloor.to_u64(), bot_c.to_u64(), floor_flat_id, f_light, sec_parity, false, scratch.shaded_rgb, mut fb)
+                    draw_flat_col_solid(assets, col, y_ffloor.to_u64(), bot_c.to_u64(), floor_flat_id, f_light, sec_parity, false, ctx, scratch, mut fb)
                 }
             }
 
@@ -1431,7 +1636,12 @@ priv fn render_wall_segment(
                 let perp_z = 1.0 / cur_inv_z
                 if y_ffloor > y_fceil {
                     let tex_u = u_over_z * perp_z + x_off_total
-                    let cm_row = compute_colormap_row(f_light, perp_z)
+                    let cm_row = if ctx.fixed_colormap != 0 {
+                        fixed_cm_row(ctx.fixed_colormap)
+                    } else {
+                        let s_idx = clamp_i64((scale * 16.0).to_i64(), 0, 47).to_u64()
+                        scratch.scalelight[wall_band_off + s_idx].to_u64()
+                    }
                     let v_step = perp_z * INV_PROJ_Y
                     let v_step_fp = f64_to_fixed(v_step)
                     let world_z_start = ctx.eye_z + (HORIZON - (y_fceil.to_f64() + 0.5)) * v_step
@@ -1439,7 +1649,7 @@ priv fn render_wall_segment(
                     draw_wall_column(
                         assets, col, y_fceil.to_u64(), y_ffloor.to_u64(),
                         mid_tex_id, tex_u, f64_to_fixed(v_start), v_step_fp,
-                        cm_row, f_light, perp_z, proc_mid_rgb, scratch.shaded_rgb, mut fb
+                        cm_row, proc_wall_light, ctx.fixed_colormap, perp_z, proc_mid_rgb, scratch.shaded_rgb, mut fb
                     )
                 }
                 if perp_z < scratch.zbuf[col] {
@@ -1457,7 +1667,12 @@ priv fn render_wall_segment(
                 if needs_wall_math {
                     let perp_z = 1.0 / cur_inv_z
                     let tex_u = u_over_z * perp_z + x_off_total
-                    let cm_row = compute_colormap_row(f_light, perp_z)
+                    let cm_row = if ctx.fixed_colormap != 0 {
+                        fixed_cm_row(ctx.fixed_colormap)
+                    } else {
+                        let s_idx = clamp_i64((scale * 16.0).to_i64(), 0, 47).to_u64()
+                        scratch.scalelight[wall_band_off + s_idx].to_u64()
+                    }
                     let v_step = perp_z * INV_PROJ_Y
                     let v_step_fp = f64_to_fixed(v_step)
 
@@ -1473,7 +1688,7 @@ priv fn render_wall_segment(
                                 draw_wall_column(
                                     assets, col, new_top.to_u64(), y_bceil.to_u64(),
                                     up_tex_id, tex_u, f64_to_fixed(v_start), v_step_fp,
-                                    cm_row, f_light, perp_z, proc_up_rgb, scratch.shaded_rgb, mut fb
+                                    cm_row, proc_wall_light, ctx.fixed_colormap, perp_z, proc_up_rgb, scratch.shaded_rgb, mut fb
                                 )
                             } else if flat_ids.is_sky_ceil {
                                 draw_sky_span(assets, ctx, col, new_top.to_u64(), y_bceil.to_u64(), scratch.col_angle_delta[col], scratch.active_rgb, mut fb)
@@ -1496,7 +1711,7 @@ priv fn render_wall_segment(
                             draw_wall_column(
                                 assets, col, y_bfloor.to_u64(), new_bot.to_u64(),
                                 lo_tex_id, tex_u, f64_to_fixed(v_start), v_step_fp,
-                                cm_row, f_light, perp_z, proc_lo_rgb, scratch.shaded_rgb, mut fb
+                                cm_row, proc_wall_light, ctx.fixed_colormap, perp_z, proc_lo_rgb, scratch.shaded_rgb, mut fb
                             )
                         }
                         // Only advance bottom clip when a lower surface was actually drawn (prevents HOM on "-" lower tex)
@@ -1550,7 +1765,7 @@ priv fn render_wall_segment(
             mid_v_anchor: masked_anchor
             x_offset_total: x_off_total
             y_offset: y_off
-            light_level: f_light
+            light_level: wall_light
             mid_depth
             sil_flags
         })
@@ -1604,24 +1819,26 @@ priv fn render_linedefs_fallback(
         if open_cols == 0 {
             break
         }
-        let ld = map.linedefs[order[i]]
+        let ld_idx = order[i]
+        let ld = map.linedefs[ld_idx]
         let v1 = map.vertices[ld.v1.to_u64()]
         let v2 = map.vertices[ld.v2.to_u64()]
+        let scroll_x = if ld.special == 48 { ctx.tick.to_f64() } else { 0.0 }
         let has_left = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
         if ld.right_sidedef != 65535 && ld.right_sidedef.to_u64() < map.sidedefs.len() {
             open_cols = render_wall_segment(
                 map, assets, heights, sector_lights, switch_toggled, ctx,
                 v1.x.to_f64(), v1.y.to_f64(), v2.x.to_f64(), v2.y.to_f64(), -1.0,
-                ld.flags, ld.right_sidedef.to_u64(), has_left,
+                ld_idx, ld.flags, ld.right_sidedef.to_u64(), has_left,
                 if has_left { ld.left_sidedef.to_u64() } else { 0 },
-                0.0, open_cols, mut scratch, mut fb
+                scroll_x, open_cols, mut scratch, mut fb
             )
             if !has_left {
                 open_cols = render_wall_segment(
                     map, assets, heights, sector_lights, switch_toggled, ctx,
                     v2.x.to_f64(), v2.y.to_f64(), v1.x.to_f64(), v1.y.to_f64(), -1.0,
-                    ld.flags, ld.right_sidedef.to_u64(), false, 0,
-                    0.0, open_cols, mut scratch, mut fb
+                    ld_idx, ld.flags, ld.right_sidedef.to_u64(), false, 0,
+                    scroll_x, open_cols, mut scratch, mut fb
                 )
             }
         }
@@ -1629,7 +1846,7 @@ priv fn render_linedefs_fallback(
             open_cols = render_wall_segment(
                 map, assets, heights, sector_lights, switch_toggled, ctx,
                 v2.x.to_f64(), v2.y.to_f64(), v1.x.to_f64(), v1.y.to_f64(), -1.0,
-                ld.flags, ld.left_sidedef.to_u64(), true, ld.right_sidedef.to_u64(),
+                ld_idx, ld.flags, ld.left_sidedef.to_u64(), true, ld.right_sidedef.to_u64(),
                 0.0, open_cols, mut scratch, mut fb
             )
         }
@@ -1648,6 +1865,7 @@ priv fn draw_wall_column(
     v_step_fp: i64,
     cm_row: u64,
     light_level: i64,
+    fixed_cm: u8,
     perp_z: f64,
     proc_rgb: (u8, u8, u8),
     shaded_rgb: Vec<u32>,
@@ -1712,7 +1930,7 @@ priv fn draw_wall_column(
 
     // Procedural deterministic brick/panel fallback (for demo WAD without TEXTURE1)
     let (br, bg, bb) = proc_rgb
-    let fog = clamp_f64(1.0 - perp_z / 960.0, 0.16, 1.0)
+    let fog = if fixed_cm == 1 { 1.0 } else { clamp_f64(1.0 - perp_z / 960.0, 0.16, 1.0) }
     let shade_base = clamp_f64(light_level.to_f64() / 255.0, 0.22, 1.0) * fog
     let u_px = mod_pos_i64(floor_i64(tex_u), 64)
     let v_fp = v_start_fp
@@ -1724,9 +1942,19 @@ priv fn draw_wall_column(
         let mortar = (v_px % 16) == 0 || brick_u == 0
         let panel = if mortar { 0.62 } else if ((u_px / 16 + row_band) & 1) == 0 { 1.0 } else { 0.90 }
         let s = shade_base * panel
-        fb.rgba[p] = clamp_u8_i64((br.to_f64() * s).to_i64())
-        fb.rgba[p + 1] = clamp_u8_i64((bg.to_f64() * s).to_i64())
-        fb.rgba[p + 2] = clamp_u8_i64((bb.to_f64() * s).to_i64())
+        let rr = clamp_u8_i64((br.to_f64() * s).to_i64())
+        let gg = clamp_u8_i64((bg.to_f64() * s).to_i64())
+        let bb_out = clamp_u8_i64((bb.to_f64() * s).to_i64())
+        if fixed_cm == 32 {
+            let inv = (255 - ((rr.to_u64() * 77 + gg.to_u64() * 150 + bb_out.to_u64() * 29) >> 8)).to_u8()
+            fb.rgba[p] = inv
+            fb.rgba[p + 1] = inv
+            fb.rgba[p + 2] = inv
+        } else {
+            fb.rgba[p] = rr
+            fb.rgba[p + 1] = gg
+            fb.rgba[p + 2] = bb_out
+        }
         p = p + 1280
         v_fp = v_fp + v_step_fp
     }
@@ -1753,10 +1981,10 @@ priv fn draw_sky_span(
         let tex_w = tex.width.to_u64()
         let tex_h = tex.height.to_u64()
         if tex_w > 0 && tex_h > 0 && tex.pixels.len() >= tex_w * tex_h {
-            // Classic DOOM sky: 256 texels per 90 degrees (1024 texels per full 360 deg).
+            // Classic DOOM sky (r_plane.c:302): `(viewangle + xtoviewangle[x]) >> 22` -> 256 texels per 90 degrees.
             // Vertical alignment: 128px skies use authentic skytexturemid=100 around HORIZON=84 (ty = y + 16),
             // clamped at tex_h-1 to avoid bottom cloud-wrap seams; >=168px tall skies align top-down.
-            let sky_u = mod_pos_i64(floor_i64(-(sky_angle * (256.0 / HALF_PI))), tex_w.to_i64())
+            let sky_u = mod_pos_i64(floor_i64(sky_angle * (256.0 / HALF_PI)), tex_w.to_i64())
             let col_base = sky_u * tex_h
             let max_ty = tex_h - 1
             if tex_h >= VIEW_H {
@@ -1853,6 +2081,7 @@ priv fn render_sprites_and_masked(
             world_z: spr.z
             flip: spr.flip != auto_flip
             light_level: light
+            fuzzy: spr.fuzzy
         })
     }
 
@@ -1971,9 +2200,11 @@ priv fn draw_vis_sprite(
 
     let inv_scale = vs.cam_z * INV_PROJ_Y
     let v_step_fp = f64_to_fixed(inv_scale)
-    let cm_row = compute_colormap_row(vs.light_level, vs.cam_z)
+    let cm_row = lookup_scalelight(scratch, vs.light_level, ctx.extra_light, ctx.fixed_colormap, scale)
     let cm_base = cm_row << 8
     let rel_ds_count = scratch.sprite_ds_idx.len()
+    let fuzz_scale = scratch.fuzz_scale
+    let max_fuzz_y = (VIEW_H - 1).to_i64()
 
     for col in col0..col1 {
         // 1-sided solid wall / closed portal depth test
@@ -2024,20 +2255,44 @@ priv fn draw_vis_sprite(
         let v_fp = f64_to_fixed(v_start)
         let p = (y0 * SCREEN_W + col) * 4
 
-        for _ in y0..y1 {
-            let ty_i = v_fp >> 16
-            if ty_i >= 0 && ty_i.to_u64() < ph {
-                let pidx = col_base + ty_i.to_u64()
-                if patch.opaque[pidx] != 0 {
-                    let raw = patch.pixels[pidx].to_u64()
-                    let c = scratch.shaded_rgb[cm_base + raw]
-                    fb.rgba[p] = (c & 255).to_u8()
-                    fb.rgba[p + 1] = ((c >> 8) & 255).to_u8()
-                    fb.rgba[p + 2] = ((c >> 16) & 255).to_u8()
+        if vs.fuzzy {
+            // Vanilla DOOM R_DrawFuzzColumn (r_draw.c:248): darkened +/-1 scanline neighbor shimmer
+            let fpos = scratch.fuzz_pos
+            for y in y0..y1 {
+                let ty_i = v_fp >> 16
+                if ty_i >= 0 && ty_i.to_u64() < ph {
+                    let pidx = col_base + ty_i.to_u64()
+                    if patch.opaque[pidx] != 0 {
+                        let dy = scratch.fuzz_offsets[fpos]
+                        fpos += 1
+                        if fpos >= 50 { fpos = 0 }
+                        let ny = clamp_i64(y.to_i64() + dy, 0, max_fuzz_y).to_u64()
+                        let np = (ny * SCREEN_W + col) * 4
+                        fb.rgba[p] = ((fb.rgba[np].to_u64() * fuzz_scale) >> 8).to_u8()
+                        fb.rgba[p + 1] = ((fb.rgba[np + 1].to_u64() * fuzz_scale) >> 8).to_u8()
+                        fb.rgba[p + 2] = ((fb.rgba[np + 2].to_u64() * fuzz_scale) >> 8).to_u8()
+                    }
                 }
+                p = p + 1280
+                v_fp = v_fp + v_step_fp
             }
-            p = p + 1280
-            v_fp = v_fp + v_step_fp
+            scratch.fuzz_pos = fpos
+        } else {
+            for _ in y0..y1 {
+                let ty_i = v_fp >> 16
+                if ty_i >= 0 && ty_i.to_u64() < ph {
+                    let pidx = col_base + ty_i.to_u64()
+                    if patch.opaque[pidx] != 0 {
+                        let raw = patch.pixels[pidx].to_u64()
+                        let c = scratch.shaded_rgb[cm_base + raw]
+                        fb.rgba[p] = (c & 255).to_u8()
+                        fb.rgba[p + 1] = ((c >> 8) & 255).to_u8()
+                        fb.rgba[p + 2] = ((c >> 16) & 255).to_u8()
+                    }
+                }
+                p = p + 1280
+                v_fp = v_fp + v_step_fp
+            }
         }
     }
 }
@@ -2088,7 +2343,7 @@ priv fn draw_masked_drawseg(
         let tx = mod_pos_i64(floor_i64(tex_u), tw.to_i64())
         let col_base = tx * th
 
-        let cm_row = compute_colormap_row(ds.light_level, perp_z)
+        let cm_row = lookup_scalelight(scratch, ds.light_level, ctx.extra_light, ctx.fixed_colormap, scale)
         let cm_base = cm_row << 8
         let v_step = perp_z * INV_PROJ_Y
         let v_step_fp = f64_to_fixed(v_step)
@@ -2136,7 +2391,8 @@ priv fn draw_flat_col_solid(
     light_level: i64,
     sector_parity: u8,
     is_ceil: bool,
-    shaded_rgb: Vec<u32>,
+    ctx: ViewCtx,
+    scratch: RenderScratch,
     mut fb: Framebuffer
 ) -> () {
     if y0 >= y1 || col >= SCREEN_W {
@@ -2146,20 +2402,25 @@ priv fn draw_flat_col_solid(
     let g: u8 = 0
     let b: u8 = 0
     if flat_id >= 0 && flat_id.to_u64() < assets.flats.len() && !assets.flats[flat_id.to_u64()].pixels.is_empty() {
-        let cm_row = compute_colormap_row(light_level, 32.0)
+        let cm_row = lookup_zlight(scratch, light_level, ctx.extra_light, ctx.fixed_colormap, 32.0)
         let raw = assets.flats[flat_id.to_u64()].pixels[0].to_u64()
-        let c = shaded_rgb[(cm_row << 8) + raw]
+        let c = scratch.shaded_rgb[(cm_row << 8) + raw]
         r = (c & 255).to_u8()
         g = ((c >> 8) & 255).to_u8()
         b = ((c >> 16) & 255).to_u8()
     } else {
-        let shade = clamp_f64(light_level.to_f64() / 255.0, 0.2, 1.0)
+        let eff_light = if ctx.fixed_colormap == 1 { 255 } else { clamp_i64(light_level + ctx.extra_light * 16, 0, 255) }
+        let shade = clamp_f64(eff_light.to_f64() / 255.0, 0.2, 1.0)
         let base_r: f64 = if is_ceil { 64.0 } else if sector_parity == 0 { 88.0 } else { 112.0 }
         let base_g: f64 = if is_ceil { 66.0 } else if sector_parity == 0 { 82.0 } else { 78.0 }
         let base_b: f64 = if is_ceil { 74.0 } else if sector_parity == 0 { 76.0 } else { 66.0 }
         r = clamp_u8_i64((base_r * shade).to_i64())
         g = clamp_u8_i64((base_g * shade).to_i64())
         b = clamp_u8_i64((base_b * shade).to_i64())
+        if ctx.fixed_colormap == 32 {
+            let inv = (255 - ((r.to_u64() * 77 + g.to_u64() * 150 + b.to_u64() * 29) >> 8)).to_u8()
+            r = inv; g = inv; b = inv
+        }
     }
     let p = (y0 * SCREEN_W + col) * 4
     for _ in y0..y1 {
@@ -2205,11 +2466,14 @@ priv fn resolve_sprite_index(assets: AssetStore, name: str) -> Option<(u64, bool
 /// Authentic 1993 DOOM psprite positioning (`R_DrawPSprite` at `centery = 84` above 32px STBAR):
 /// `screen_x = bob_x - patch.left_offset`
 /// `screen_y = (32 - 16) + bob_y - patch.top_offset` (clipped strictly to `y < 168`).
+/// Weapon body uses close-up sector lighting (`scalelight[band][47]` + `extra_light`, or fuzz when `player_fuzzy`),
+/// while ONLY `flash_sprite` is forced fullbright (`cm_row = 0`, unless Invulnerability `fixed_colormap == 32`).
 priv fn draw_weapon_overlay(
     assets: AssetStore,
     weapon: RenderWeapon,
     sector_light: i64,
-    shaded_rgb: Vec<u32>,
+    ctx: ViewCtx,
+    mut scratch: RenderScratch,
     mut fb: Framebuffer
 ) -> () {
     let drew_real = false
@@ -2221,8 +2485,12 @@ priv fn draw_weapon_overlay(
             let patch = assets.sprites[idx]
             let dx = bx - patch.left_offset.to_i64()
             let dy = 16 + by - patch.top_offset.to_i64()
-            let cm_row = if has_flash { 0 } else { compute_colormap_row(sector_light, 40.0) }
-            blit_patch_shaded(patch, dx, dy, VIEW_H, cm_row, shaded_rgb, mut fb)
+            if weapon.player_fuzzy {
+                blit_patch_fuzz(patch, dx, dy, VIEW_H, mut scratch, mut fb)
+            } else {
+                let cm_row = lookup_scalelight_idx(scratch, sector_light, ctx.extra_light, ctx.fixed_colormap, 47)
+                blit_patch_shaded(patch, dx, dy, VIEW_H, cm_row, scratch.shaded_rgb, mut fb)
+            }
             drew_real = true
         }
     }
@@ -2231,12 +2499,64 @@ priv fn draw_weapon_overlay(
             let fpatch = assets.sprites[fidx]
             let dx = bx - fpatch.left_offset.to_i64()
             let dy = 16 + by - fpatch.top_offset.to_i64()
-            blit_patch_shaded(fpatch, dx, dy, VIEW_H, 0, shaded_rgb, mut fb)
+            let flash_cm: u64 = if ctx.fixed_colormap == 32 { 32 } else { 0 }
+            blit_patch_shaded(fpatch, dx, dy, VIEW_H, flash_cm, scratch.shaded_rgb, mut fb)
         }
     }
     if !drew_real && !weapon.sprite_name.is_empty() {
         draw_procedural_weapon(weapon, mut fb)
     }
+}
+
+priv fn blit_patch_fuzz(
+    patch: Patch,
+    dst_x: i64,
+    dst_y: i64,
+    max_y: u64,
+    mut scratch: RenderScratch,
+    mut fb: Framebuffer
+) -> () {
+    let pw = patch.width.to_u64()
+    let ph = patch.height.to_u64()
+    if pw == 0 || ph == 0 || patch.pixels.len() < pw * ph || patch.opaque.len() < pw * ph || max_y == 0 {
+        return
+    }
+    let px0 = if dst_x < 0 { (-dst_x).to_u64() } else { 0 }
+    let px1_i = min_i64(pw.to_i64(), SCREEN_W.to_i64() - dst_x)
+    let py0 = if dst_y < 0 { (-dst_y).to_u64() } else { 0 }
+    let py1_i = min_i64(ph.to_i64(), max_y.to_i64() - dst_y)
+    if px1_i <= px0.to_i64() || py1_i <= py0.to_i64() {
+        return
+    }
+    let px1 = px1_i.to_u64()
+    let py1 = py1_i.to_u64()
+    let sy0 = (dst_y + py0.to_i64()).to_u64()
+    let max_fuzz_y = (max_y - 1).to_i64()
+    let fuzz_scale = scratch.fuzz_scale
+    let fpos = scratch.fuzz_pos
+
+    for px in px0..px1 {
+        let sx = (dst_x + px.to_i64()).to_u64()
+        let col_base = px * ph
+        let sy = sy0
+        let p = (sy0 * SCREEN_W + sx) * 4
+        for py in py0..py1 {
+            let pidx = col_base + py
+            if patch.opaque[pidx] != 0 {
+                let dy = scratch.fuzz_offsets[fpos]
+                fpos += 1
+                if fpos >= 50 { fpos = 0 }
+                let ny = clamp_i64(sy.to_i64() + dy, 0, max_fuzz_y).to_u64()
+                let np = (ny * SCREEN_W + sx) * 4
+                fb.rgba[p] = ((fb.rgba[np].to_u64() * fuzz_scale) >> 8).to_u8()
+                fb.rgba[p + 1] = ((fb.rgba[np + 1].to_u64() * fuzz_scale) >> 8).to_u8()
+                fb.rgba[p + 2] = ((fb.rgba[np + 2].to_u64() * fuzz_scale) >> 8).to_u8()
+            }
+            p = p + 1280
+            sy += 1
+        }
+    }
+    scratch.fuzz_pos = fpos
 }
 
 priv fn draw_procedural_weapon(weapon: RenderWeapon, mut fb: Framebuffer) -> () {
@@ -2290,10 +2610,88 @@ priv fn draw_crosshair(mut fb: Framebuffer) -> () {
     }
 }
 
-priv fn apply_rgb_flash_tint(pain_timer: u8, pickup_timer: u8, mut fb: Framebuffer) -> () {
-    let total = SCREEN_W * VIEW_H
-    if pain_timer > 0 {
-        let strength = clamp_i64(pain_timer.to_i64() * 14, 24, 140)
+/// Top-left DOOM `HU_stuff` message renderer using cached `STCFN033..STCFN095` patches
+/// (with crisp pixel-font + drop-shadow fallback for `demo.wad`).
+priv fn draw_hud_message(
+    assets: AssetStore,
+    message: str,
+    hc: HudPatchCache,
+    active_rgb: Vec<u32>,
+    mut fb: Framebuffer
+) -> () {
+    if message.is_empty() {
+        return
+    }
+    // Check if WAD provides STCFN font patches (check 'A' = 65 -> idx 32)
+    let has_stcfn = hc.stcfn.len() > 32 && hc.stcfn[32] >= 0
+    if has_stcfn {
+        let cx: i64 = 2
+        let cy: i64 = 2
+        for i in 0..message.len() {
+            let ch = to_upper_byte(message.byte(i))
+            if ch == '\n' {
+                cx = 2
+                cy += 8
+                continue
+            }
+            if ch == ' ' {
+                cx += 4
+                continue
+            }
+            if ch >= 33 && ch <= 95 {
+                let idx = (ch - 33).to_u64()
+                let pid = if idx < hc.stcfn.len() { hc.stcfn[idx] } else { -1 }
+                if pid >= 0 && pid.to_u64() < assets.patches.len() {
+                    let patch = assets.patches[pid.to_u64()]
+                    let pw = patch.width.to_i64()
+                    if cx + pw > SCREEN_W.to_i64() - 2 {
+                        cx = 2
+                        cy += 8
+                    }
+                    if cy + 8 <= VIEW_H.to_i64() {
+                        let dst_x = cx - patch.left_offset.to_i64()
+                        let dst_y = cy - patch.top_offset.to_i64()
+                        blit_patch_rgb(patch, dst_x, dst_y, VIEW_H, active_rgb, mut fb)
+                    }
+                    cx += pw
+                } else {
+                    cx += 4
+                }
+            }
+        }
+        return
+    }
+
+    // Crisp pixel-font fallback for demo WAD (no STCFN* patches)
+    let cx: u64 = 2
+    let cy: u64 = 2
+    for i in 0..message.len() {
+        let ch = to_upper_byte(message.byte(i))
+        if ch == '\n' {
+            cx = 2
+            cy += 7
+            continue
+        }
+        if ch == ' ' {
+            cx += 4
+            continue
+        }
+        if cx + 4 >= SCREEN_W {
+            cx = 2
+            cy += 7
+        }
+        if cy + 6 <= VIEW_H {
+            draw_glyph_3x5(cx + 1, cy + 1, ch, 12, 10, 10, mut fb)
+            draw_glyph_3x5(cx, cy, ch, 232, 76, 52, mut fb)
+        }
+        cx += 5
+    }
+}
+
+priv fn apply_rgb_flash_tint(pal_idx: u64, mut fb: Framebuffer) -> () {
+    let total = SCREEN_W * SCREEN_H
+    if pal_idx >= 1 && pal_idx <= 8 {
+        let strength = clamp_i64(pal_idx.to_i64() * 18, 24, 150)
         let inv = 256 - strength
         for i in 0..total {
             let p = i * 4
@@ -2304,14 +2702,26 @@ priv fn apply_rgb_flash_tint(pain_timer: u8, pickup_timer: u8, mut fb: Framebuff
             fb.rgba[p + 1] = clamp_u8_i64(g)
             fb.rgba[p + 2] = clamp_u8_i64(b)
         }
-    } else if pickup_timer > 0 {
-        let strength = clamp_i64(pickup_timer.to_i64() * 12, 20, 100)
+    } else if pal_idx >= 9 && pal_idx <= 12 {
+        let strength = clamp_i64((pal_idx - 8).to_i64() * 24, 24, 104)
         let inv = 256 - strength
         for i in 0..total {
             let p = i * 4
             let r = (fb.rgba[p].to_i64() * inv + 235 * strength) >> 8
             let g = (fb.rgba[p + 1].to_i64() * inv + 205 * strength) >> 8
             let b = (fb.rgba[p + 2].to_i64() * inv + 64 * strength) >> 8
+            fb.rgba[p] = clamp_u8_i64(r)
+            fb.rgba[p + 1] = clamp_u8_i64(g)
+            fb.rgba[p + 2] = clamp_u8_i64(b)
+        }
+    } else if pal_idx == 13 {
+        let strength: i64 = 64
+        let inv: i64 = 192
+        for i in 0..total {
+            let p = i * 4
+            let r = (fb.rgba[p].to_i64() * inv + 36 * strength) >> 8
+            let g = (fb.rgba[p + 1].to_i64() * inv + 220 * strength) >> 8
+            let b = (fb.rgba[p + 2].to_i64() * inv + 48 * strength) >> 8
             fb.rgba[p] = clamp_u8_i64(r)
             fb.rgba[p + 1] = clamp_u8_i64(g)
             fb.rgba[p + 2] = clamp_u8_i64(b)
@@ -2358,14 +2768,21 @@ priv fn draw_status_bar(
             blit_stbar_patch_id(assets, hc.stf_st[0], 143, 168, hud_rgb, mut fb)
         }
 
-        // Keycards at x=239 (authentic DOOM y=171, 181, 191 with V_DrawPatch offset subtraction)
-        if (hud.keys_mask & 1) != 0 {
+        // Keys at x=239 (authentic DOOM y=171 Blue, 181 Yellow, 191 Red).
+        // Bits 0..2 = keycards (STKEYS0..2), bits 3..5 = skull keys (STKEYS3..5; overrides card if both held).
+        if (hud.keys_mask & 8) != 0 && hc.stkeys[3] >= 0 {
+            blit_stbar_patch_id(assets, hc.stkeys[3], 239, 171, hud_rgb, mut fb)
+        } else if (hud.keys_mask & 1) != 0 {
             blit_stbar_patch_id(assets, hc.stkeys[0], 239, 171, hud_rgb, mut fb)
         }
-        if (hud.keys_mask & 2) != 0 {
+        if (hud.keys_mask & 16) != 0 && hc.stkeys[4] >= 0 {
+            blit_stbar_patch_id(assets, hc.stkeys[4], 239, 181, hud_rgb, mut fb)
+        } else if (hud.keys_mask & 2) != 0 {
             blit_stbar_patch_id(assets, hc.stkeys[1], 239, 181, hud_rgb, mut fb)
         }
-        if (hud.keys_mask & 4) != 0 {
+        if (hud.keys_mask & 32) != 0 && hc.stkeys[5] >= 0 {
+            blit_stbar_patch_id(assets, hc.stkeys[5], 239, 191, hud_rgb, mut fb)
+        } else if (hud.keys_mask & 4) != 0 {
             blit_stbar_patch_id(assets, hc.stkeys[2], 239, 191, hud_rgb, mut fb)
         }
 
@@ -2411,9 +2828,18 @@ priv fn draw_status_bar(
     draw_num_5x7(146, 183, if hud.armor < 0 { 0 } else { hud.armor }, 86, 200, 120, mut fb)
 
     draw_text_5x7(212, 172, "KEYS", 180, 180, 180, mut fb)
-    if (hud.keys_mask & 1) != 0 { draw_rect(214, 184, 9, 7, 50, 120, 240, mut fb) }
-    if (hud.keys_mask & 2) != 0 { draw_rect(226, 184, 9, 7, 240, 210, 48, mut fb) }
-    if (hud.keys_mask & 4) != 0 { draw_rect(238, 184, 9, 7, 230, 50, 50, mut fb) }
+    if (hud.keys_mask & (1 | 8)) != 0 {
+        draw_rect(214, 184, 9, 7, 50, 120, 240, mut fb)
+        if (hud.keys_mask & 8) != 0 { draw_rect(217, 186, 3, 3, 240, 240, 255, mut fb) }
+    }
+    if (hud.keys_mask & (2 | 16)) != 0 {
+        draw_rect(226, 184, 9, 7, 240, 210, 48, mut fb)
+        if (hud.keys_mask & 16) != 0 { draw_rect(229, 186, 3, 3, 255, 255, 220, mut fb) }
+    }
+    if (hud.keys_mask & (4 | 32)) != 0 {
+        draw_rect(238, 184, 9, 7, 230, 50, 50, mut fb)
+        if (hud.keys_mask & 32) != 0 { draw_rect(241, 186, 3, 3, 255, 230, 230, mut fb) }
+    }
 
     draw_text_5x7(264, 172, hud.level_name, 224, 196, 112, mut fb)
     draw_num_5x7(264, 183, hud.kills.to_i32(), 200, 200, 200, mut fb)
@@ -2550,8 +2976,11 @@ priv fn draw_stbar_arms_digit(
 }
 
 priv fn pick_face_patch_id(hc: HudPatchCache, hud: RenderHud) -> i32 {
-    if !hud.alive || hud.health <= 0 {
+    if !hud.alive || hud.health <= 0 || hud.face_mode == 7 {
         return hc.stf_dead
+    }
+    if hud.face_mode == 6 && hc.stf_god >= 0 {
+        return hc.stf_god
     }
     let bracket: u64 = if hud.health >= 80 {
         0
@@ -2564,17 +2993,22 @@ priv fn pick_face_patch_id(hc: HudPatchCache, hud: RenderHud) -> i32 {
     } else {
         4
     }
-    if hud.pain_timer > 0 {
-        if hud.pain_timer >= 10 && hc.stf_ouch[bracket] >= 0 {
-            return hc.stf_ouch[bracket]
-        }
-        let id = if ((hud.tick >> 3) & 1) == 0 { hc.stf_tr[bracket] } else { hc.stf_tl[bracket] }
-        if id >= 0 {
-            return id
-        }
-    }
-    if hud.pickup_timer > 0 && hc.stf_evl[bracket] >= 0 {
+    // Explicit vanilla mugshot expressions driven by gameplay (`face_mode`):
+    // 1=evil grin (new weapon), 2=rampage/kill, 3=ouch, 4=turn left, 5=turn right
+    if hud.face_mode == 1 && hc.stf_evl[bracket] >= 0 {
         return hc.stf_evl[bracket]
+    }
+    if hud.face_mode == 2 && hc.stf_kill[bracket] >= 0 {
+        return hc.stf_kill[bracket]
+    }
+    if hud.face_mode == 3 && hc.stf_ouch[bracket] >= 0 {
+        return hc.stf_ouch[bracket]
+    }
+    if hud.face_mode == 4 && hc.stf_tl[bracket] >= 0 {
+        return hc.stf_tl[bracket]
+    }
+    if hud.face_mode == 5 && hc.stf_tr[bracket] >= 0 {
+        return hc.stf_tr[bracket]
     }
     // Deterministic classic DOOM idle gaze cycle: straight -> look left -> straight -> look right
     let phase = (hud.tick / 35) % 4
@@ -2675,14 +3109,45 @@ priv fn blit_patch_rgb(
     }
 }
 
-priv fn compute_colormap_row(light_level: i64, dist: f64) -> u64 {
-    if light_level >= 255 {
-        return 0
+priv fn light_band(light_level: i64, extra_light: i64) -> u64 {
+    clamp_i64((light_level >> 4) + extra_light, 0, 15).to_u64()
+}
+
+priv fn fixed_cm_row(fixed_cm: u8) -> u64 {
+    if fixed_cm == 1 {
+        0
+    } else if fixed_cm < 34 {
+        fixed_cm.to_u64()
+    } else {
+        32
     }
-    let clamped = clamp_i64(light_level, 0, 255)
-    let base = (255 - clamped) * 26 / 255
-    let dist_add = min_i64((dist * 0.012).to_i64() - 2, 18)
-    clamp_i64(base + dist_add, 0, 31).to_u64()
+}
+
+priv fn lookup_scalelight(scratch: RenderScratch, light_level: i64, extra_light: i64, fixed_cm: u8, scale: f64) -> u64 {
+    if fixed_cm != 0 {
+        return fixed_cm_row(fixed_cm)
+    }
+    let band = light_band(light_level, extra_light)
+    let s_idx = clamp_i64((scale * 16.0).to_i64(), 0, 47).to_u64()
+    scratch.scalelight[band * 48 + s_idx].to_u64()
+}
+
+priv fn lookup_scalelight_idx(scratch: RenderScratch, light_level: i64, extra_light: i64, fixed_cm: u8, scale_idx: u64) -> u64 {
+    if fixed_cm != 0 {
+        return fixed_cm_row(fixed_cm)
+    }
+    let band = light_band(light_level, extra_light)
+    let s_idx = if scale_idx < 48 { scale_idx } else { 47 }
+    scratch.scalelight[band * 48 + s_idx].to_u64()
+}
+
+priv fn lookup_zlight(scratch: RenderScratch, light_level: i64, extra_light: i64, fixed_cm: u8, dist: f64) -> u64 {
+    if fixed_cm != 0 {
+        return fixed_cm_row(fixed_cm)
+    }
+    let band = light_band(light_level, extra_light)
+    let z_idx = clamp_i64((dist * 0.0625).to_i64(), 0, 127).to_u64()
+    scratch.zlight[band * 128 + z_idx].to_u64()
 }
 
 priv fn get_sec_floor(map: MapData, heights: SectorHeights, sec_idx: u64) -> f64 {
@@ -2781,12 +3246,14 @@ priv fn glyph_bits(ch: u8) -> u32 {
     if ch == 'G' { return 14699 }
     if ch == 'H' { return 23533 }
     if ch == 'I' { return 29847 }
+    if ch == 'J' { return 4686 }
     if ch == 'K' { return 23277 }
     if ch == 'L' { return 18727 }
     if ch == 'M' { return 24429 }
     if ch == 'N' { return 24445 }
     if ch == 'O' { return 31599 }
     if ch == 'P' { return 27556 }
+    if ch == 'Q' { return 31595 }
     if ch == 'R' { return 27565 }
     if ch == 'S' { return 31183 }
     if ch == 'T' { return 29842 }
@@ -2795,6 +3262,15 @@ priv fn glyph_bits(ch: u8) -> u32 {
     if ch == 'W' { return 23549 }
     if ch == 'X' { return 23213 }
     if ch == 'Y' { return 23186 }
+    if ch == 'Z' { return 29351 }
+    if ch == '!' { return 9346 }
+    if ch == '.' { return 2 }
+    if ch == ',' { return 18 }
+    if ch == ':' { return 1040 }
+    if ch == '/' { return 4756 }
+    if ch == '\'' { return 9216 }
+    if ch == '?' { return 29314 }
+    if ch == '%' { return 21157 }
     0
 }
 

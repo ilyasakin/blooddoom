@@ -1118,3 +1118,457 @@ test "cyclic malformed BSP nodes and extreme/NaN math inputs terminate safely" {
     // NaN camera inputs must also return cleanly without trapping
     render_frame_full(map, assets, nan, nan, nan, nan, heights, [], weapon, hud, mut scratch, mut fb)
 }
+
+test "vanilla scalelight/zlight, fake contrast, extralight, fixed_colormap, weapon lighting, and scrolling wall 48" {
+    let scratch = RenderScratch.new()
+    // Verify vanilla scalelight[16][48] and zlight[16][128] exact r_main.c values:
+    // band 15 (light=240..255) -> startmap=0 -> row 0 at ALL distances!
+    assert scratch.scalelight[15 * 48 + 0] == 0
+    assert scratch.scalelight[15 * 48 + 47] == 0
+    assert scratch.zlight[15 * 128 + 0] == 0
+    assert scratch.zlight[15 * 128 + 127] == 0
+    // band 9 (light=144) -> startmap=24: close (j=40) = 24-20 = 4, far (j=4) = 24-2 = 22
+    assert scratch.scalelight[9 * 48 + 40] == 4
+    assert scratch.scalelight[9 * 48 + 4] == 22
+    // band 9 zlight: j=0 (very close) -> 0, j=10 (dist~168, scale=14, 24-7=17), j=127 -> 24
+    assert scratch.zlight[9 * 128 + 0] == 0
+    assert scratch.zlight[9 * 128 + 10] == 17
+    assert scratch.zlight[9 * 128 + 127] == 24
+
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else { assert false; return }
+    let map = wad.load_map(midx)?
+    // Set sector 0 to medium-dark light 112 so fake contrast, extralight, fixed_colormap, and weapon lighting show clearly
+    map.sectors[0].light_level = 112
+    // Make pillar south wall (linedef 9) a scrolling wall (special 48)
+    map.linedefs[9].special = 48
+
+    let pal = make_identity_palette()
+    let colormaps: Vec<u8> = Vec.with_capacity<u8>(34 * 256)
+    for row in 0..34 {
+        for c in 0..256 {
+            if row == 32 {
+                colormaps.push((255 - c).to_u8()) // INVERSECOLORMAP
+            } else {
+                let dim = if row < 32 { row * 6 } else { 0 }
+                colormaps.push(if c > dim { (c - dim).to_u8() } else { 0 })
+            }
+        }
+    }
+
+    // Horizontal gradient texture for COMPTALL so scrolling wall 48 shifts visibly across ticks
+    let scroll_px: Vec<u8> = Vec.with_capacity<u8>(64 * 64)
+    let scroll_op: Vec<u8> = Vec.filled<u8>(64 * 64, 1)
+    for x in 0..64 {
+        for _ in 0..64 {
+            scroll_px.push((120 + (x * 2)).to_u8())
+        }
+    }
+    let textures: Vec<Texture> = [
+        make_solid_tex("STARTAN3", 64, 64, 220),
+        Texture { name: "COMPTALL", width: 64, height: 64, pixels: scroll_px, opaque: scroll_op }
+    ]
+    let tex_index: Map<str, u64> = Map.new()
+    tex_index.insert("STARTAN3", 0)
+    tex_index.insert("COMPTALL", 1)
+
+    let sprites_store: Vec<Patch> = [
+        make_solid_patch("PISGA0", 57, 62, -126, -106, 200),
+        make_solid_patch("PISFA0", 41, 38, -140, -66, 250)
+    ]
+    let sprite_index: Map<str, u64> = Map.new()
+    sprite_index.insert("PISGA0", 0)
+    sprite_index.insert("PISFA0", 1)
+
+    let assets = AssetStore {
+        palette: pal.clone()
+        palettes: [pal]
+        colormaps
+        has_colormap: true
+        textures
+        tex_index
+        flats: []
+        flat_index: Map.new()
+        sprites: sprites_store
+        sprite_index
+        sprite_lookup: Map.new()
+        patches: []
+        patch_index: Map.new()
+        sky_tex: .None
+    }
+
+    let heights = SectorHeights.from_map(map)
+    let no_wpn = RenderWeapon { sprite_name: "", bob_x: 0.0, bob_y: 0.0, flash_sprite: "" }
+    let base_hud = RenderHud {
+        health: 100
+        armor: 0
+        ammo: 50
+        weapon: 2
+        keys_mask: 0
+        pain_timer: 0
+        pickup_timer: 0
+        kills: 0
+        total_monsters: 0
+        level_name: "E1M1"
+    }
+
+    // 1. Fake contrast: East wall (N-S, v1.x == v2.x -> +16 light) must be BRIGHTER than South wall (E-W, v1.y == v2.y -> -16 light) at equal distance (128u)!
+    // East wall is at x=256 (stand at (128, -160) facing East angle=0 -> dist=128)
+    // South wall is at y=-256 (stand at (128, -128) facing South angle=-HALF_PI -> dist=128)
+    let fb_ns = Framebuffer.new()
+    let fb_ew = Framebuffer.new()
+    render_frame_full(map, assets, 128.0, -160.0, 41.0, 0.0, heights, [], no_wpn, base_hud, mut scratch, mut fb_ns)
+    render_frame_full(map, assets, 128.0, -128.0, 41.0, -HALF_PI, heights, [], no_wpn, base_hud, mut scratch, mut fb_ew)
+    let px_ns = fb_ns.rgba[(84 * SCREEN_W + 160) * 4]
+    let px_ew = fb_ew.rgba[(84 * SCREEN_W + 160) * 4]
+    assert px_ns > px_ew
+
+    // 2. extralight brightens walls during gun fire
+    let fb_extra = Framebuffer.new()
+    let hud_extra = RenderHud { extra_light: 2, ..base_hud.clone() }
+    render_frame_full(map, assets, 128.0, -128.0, 41.0, -HALF_PI, heights, [], no_wpn, hud_extra, mut scratch, mut fb_extra)
+    assert fb_extra.rgba[(84 * SCREEN_W + 160) * 4] > px_ew
+
+    // 3. fixed_colormap == 1 (LightAmp fullbright) gives un-dimmed color 220; == 32 (Invuln) gives inverted 255-220 = 35!
+    let fb_amp = Framebuffer.new()
+    let fb_inv = Framebuffer.new()
+    render_frame_full(map, assets, 128.0, -128.0, 41.0, -HALF_PI, heights, [], no_wpn, RenderHud { fixed_colormap: 1, ..base_hud.clone() }, mut scratch, mut fb_amp)
+    render_frame_full(map, assets, 128.0, -128.0, 41.0, -HALF_PI, heights, [], no_wpn, RenderHud { fixed_colormap: 32, ..base_hud.clone() }, mut scratch, mut fb_inv)
+    assert fb_amp.rgba[(84 * SCREEN_W + 160) * 4] == 220
+    assert fb_inv.rgba[(84 * SCREEN_W + 160) * 4] == 35
+
+    // 4. Weapon psprite lighting: in dark sector (light=64 -> band 4 -> startmap=44 -> scalelight[4][47]=21),
+    //    weapon body stays shaded (< 200) even while flash_sprite is forced fullbright (250)!
+    let dark_lights: Vec<i16> = Vec.filled<i16>(map.sectors.len(), 64)
+    let sw_empty: Vec<u8> = Vec.filled<u8>(map.sidedefs.len(), 0)
+    let wpn_fire = RenderWeapon { sprite_name: "PISGA0", bob_x: 0.0, bob_y: 0.0, flash_sprite: "PISFA0" }
+    let fb_wpn = Framebuffer.new()
+    render_frame_ex(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, dark_lights, sw_empty, [], wpn_fire, base_hud, mut scratch, mut fb_wpn)
+    assert fb_wpn.rgba[(130 * SCREEN_W + 140) * 4] < 200 // weapon body shaded by sector light!
+    assert fb_wpn.rgba[(90 * SCREEN_W + 150) * 4] == 250 // muzzle flash forced fullbright!
+
+    // 5. Scrolling wall special 48 shifts pillar texture horizontally as tick advances
+    let fb_sc0 = Framebuffer.new()
+    let fb_sc8 = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], no_wpn, RenderHud { tick: 0, ..base_hud.clone() }, mut scratch, mut fb_sc0)
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], no_wpn, RenderHud { tick: 8, ..base_hud.clone() }, mut scratch, mut fb_sc8)
+    assert fb_sc0.rgba[(84 * SCREEN_W + 160) * 4] != fb_sc8.rgba[(84 * SCREEN_W + 160) * 4]
+}
+
+test "Spectre fuzz, player_fuzzy weapon, full-screen PLAYPAL radsuit/pain tint, skull keys, face_mode, and STCFN messages" {
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else { assert false; return }
+    let map = wad.load_map(midx)?
+
+    // Build 14 PLAYPAL tables where pal 13 (radsuit) shifts green channel strongly
+    let base_pal = make_identity_palette()
+    let palettes: Vec<Vec<Rgb>> = []
+    for p in 0..14 {
+        let pal: Vec<Rgb> = []
+        for c in 0..256 {
+            let v = c.to_u8()
+            if p == 13 {
+                pal.push(Rgb { r: v / 2, g: 240, b: v / 2 })
+            } else {
+                pal.push(Rgb { r: v, g: v, b: v })
+            }
+        }
+        palettes.push(move pal)
+    }
+
+    let colormaps: Vec<u8> = Vec.with_capacity<u8>(34 * 256)
+    for row in 0..34 {
+        let dim = if row < 32 { row * 6 } else { 0 }
+        for c in 0..256 {
+            colormaps.push(if c > dim { (c - dim).to_u8() } else { 0 })
+        }
+    }
+
+    let sprites_store: Vec<Patch> = [
+        make_solid_patch("SARGA1", 24, 40, 12, 40, 220),
+        make_solid_patch("PISGA0", 57, 62, -126, -106, 200)
+    ]
+    let sprite_index: Map<str, u64> = Map.new()
+    sprite_index.insert("SARGA1", 0)
+    sprite_index.insert("PISGA0", 1)
+
+    let patches: Vec<Patch> = []
+    let patch_index: Map<str, u64> = Map.new()
+    patch_index.insert("STBAR", patches.len()); patches.push(make_solid_patch("STBAR", 320, 32, 0, 0, 80))
+    patch_index.insert("STKEYS0", patches.len()); patches.push(make_solid_patch("STKEYS0", 7, 5, 0, 0, 100))
+    patch_index.insert("STKEYS3", patches.len()); patches.push(make_solid_patch("STKEYS3", 7, 5, 0, 0, 210))
+    patch_index.insert("STFKILL0", patches.len()); patches.push(make_solid_patch("STFKILL0", 24, 29, 0, 0, 177))
+    patch_index.insert("STFGOD0", patches.len()); patches.push(make_solid_patch("STFGOD0", 24, 29, 0, 0, 199))
+    patch_index.insert("STFST01", patches.len()); patches.push(make_solid_patch("STFST01", 24, 29, 0, 0, 150))
+    // STCFN065 ('A') and STCFN072 ('H') and STCFN073 ('I') for HUD message test
+    patch_index.insert("STCFN065", patches.len()); patches.push(make_solid_patch("STCFN065", 6, 7, 0, 0, 233))
+    patch_index.insert("STCFN072", patches.len()); patches.push(make_solid_patch("STCFN072", 6, 7, 0, 0, 234))
+    patch_index.insert("STCFN073", patches.len()); patches.push(make_solid_patch("STCFN073", 4, 7, 0, 0, 235))
+
+    let assets = AssetStore {
+        palette: base_pal
+        palettes
+        colormaps
+        has_colormap: true
+        textures: [
+            make_solid_tex("STARTAN3", 64, 64, 180),
+            make_solid_tex("COMPTALL", 64, 64, 200)
+        ]
+        tex_index: Map.new()
+        flats: []
+        flat_index: Map.new()
+        sprites: sprites_store
+        sprite_index
+        sprite_lookup: Map.new()
+        patches
+        patch_index
+        sky_tex: .None
+    }
+    assets.tex_index.insert("STARTAN3", 0)
+    assets.tex_index.insert("COMPTALL", 1)
+
+    let heights = SectorHeights.from_map(map)
+    let no_wpn = RenderWeapon { sprite_name: "", bob_x: 0.0, bob_y: 0.0, flash_sprite: "" }
+    let base_hud = RenderHud {
+        health: 100
+        armor: 0
+        ammo: 50
+        weapon: 2
+        keys_mask: 0
+        pain_timer: 0
+        pickup_timer: 0
+        kills: 0
+        total_monsters: 0
+        level_name: "E1M1"
+    }
+    let scratch = RenderScratch.new()
+
+    // 1. Spectre fuzzy sprite darkens background without painting opaque pink color 220, and is deterministic across calls
+    let fb_bg = Framebuffer.new()
+    let fb_fuzz1 = Framebuffer.new()
+    let fb_fuzz2 = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], no_wpn, base_hud, mut scratch, mut fb_bg)
+    let spr_fuzz: Vec<RenderSprite> = [
+        RenderSprite { x: 0.0, y: -90.0, z: 0.0, sprite_name: "SARGA1", flip: false, light_override: 255, fuzzy: true }
+    ]
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, spr_fuzz, no_wpn, base_hud, mut scratch, mut fb_fuzz1)
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, spr_fuzz, no_wpn, base_hud, mut scratch, mut fb_fuzz2)
+    assert fb_fuzz1.hash_fnv1a() == fb_fuzz2.hash_fnv1a()
+    let bg_v = fb_bg.rgba[(95 * SCREEN_W + 160) * 4]
+    let fz_v = fb_fuzz1.rgba[(95 * SCREEN_W + 160) * 4]
+    assert fz_v < bg_v && fz_v != 220
+
+    // 2. Partial invisibility player_fuzzy weapon darkens background rather than painting solid 200
+    let fb_w_fuzz = Framebuffer.new()
+    let wpn_fuzz = RenderWeapon { sprite_name: "PISGA0", bob_x: 0.0, bob_y: 0.0, flash_sprite: "", player_fuzzy: true }
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], wpn_fuzz, base_hud, mut scratch, mut fb_w_fuzz)
+    assert fb_w_fuzz.rgba[(130 * SCREEN_W + 140) * 4] != 200
+    assert fb_w_fuzz.hash_fnv1a() != fb_bg.hash_fnv1a()
+
+    // 3. Radsuit palette 13 tints ENTIRE screen INCLUDING STBAR!
+    let fb_rad = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], no_wpn, RenderHud { radsuit_timer: 200, ..base_hud.clone() }, mut scratch, mut fb_rad)
+    assert fb_rad.rgba[(175 * SCREEN_W + 10) * 4 + 1] == 240 // STBAR pixel green channel tinted by PLAYPAL[13]!
+
+    // 4. Skull key overrides keycard in slot (bits 0 and 3 both set -> STKEYS3 color 210), face_mode=2 -> STFKILL0 (177), face_mode=6 -> STFGOD0 (199)
+    let fb_hud1 = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], no_wpn, RenderHud {
+        keys_mask: 1 | 8
+        face_mode: 2
+        message: "HI"
+        ..base_hud.clone()
+    }, mut scratch, mut fb_hud1)
+    assert fb_hud1.rgba[(172 * SCREEN_W + 240) * 4] == 210 // STKEYS3 blue skull overrides STKEYS0 blue card!
+    assert fb_hud1.rgba[(175 * SCREEN_W + 150) * 4] == 177 // STFKILL0 rampage face!
+    assert fb_hud1.rgba[(4 * SCREEN_W + 4) * 4] == 234     // STCFN072 'H' at (2, 2)!
+    assert fb_hud1.rgba[(4 * SCREEN_W + 9) * 4] == 235     // STCFN073 'I' at (8, 2)!
+
+    let fb_god = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], no_wpn, RenderHud { face_mode: 6, ..base_hud.clone() }, mut scratch, mut fb_god)
+    assert fb_god.rgba[(175 * SCREEN_W + 150) * 4] == 199 // STFGOD0 god mode face!
+}
+
+test "overhead vector automap marks mapped_linedefs, respects ML_DONTDRAW/ML_SECRET, supports IDDT and save/load helpers" {
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else { assert false; return }
+    let map = wad.load_map(midx)?
+    let assets = AssetStore.empty()
+    let heights = SectorHeights.from_map(map)
+    let no_wpn = RenderWeapon { sprite_name: "", bob_x: 0.0, bob_y: 0.0, flash_sprite: "" }
+    let base_hud = RenderHud {
+        health: 100
+        armor: 0
+        ammo: 50
+        weapon: 2
+        keys_mask: 0
+        pain_timer: 0
+        pickup_timer: 0
+        kills: 0
+        total_monsters: 0
+        level_name: "E1M1"
+    }
+    let scratch = RenderScratch.new()
+    let fb = Framebuffer.new()
+
+    // 1. Rendering 3D frame populates mapped_linedefs automatically
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], no_wpn, base_hud, mut scratch, mut fb)
+    let mapped = scratch.get_mapped_linedefs()
+    assert mapped.len() == map.linedefs.len()
+    let seen_count: u64 = 0
+    for m in mapped {
+        if m != 0 { seen_count += 1 }
+    }
+    assert seen_count > 0
+
+    // 2. Automap mode 1 renders black background, red mapped walls, white centered player arrow, and intact STBAR
+    let fb_am1 = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], no_wpn, RenderHud {
+        automap_mode: 1
+        automap_zoom: 1.5
+        ..base_hud.clone()
+    }, mut scratch, mut fb_am1)
+    let red_px: u64 = 0
+    let white_px: u64 = 0
+    for y in 0..VIEW_H {
+        for x in 0..SCREEN_W {
+            let p = (y * SCREEN_W + x) * 4
+            let r = fb_am1.rgba[p]
+            let g = fb_am1.rgba[p + 1]
+            let b = fb_am1.rgba[p + 2]
+            if r == 216 && g == 44 && b == 44 { red_px += 1 }
+            if r == 255 && g == 255 && b == 255 { white_px += 1 }
+        }
+    }
+    assert red_px > 40
+    assert white_px > 10
+
+    // 3. Automap mode 3 (IDDT lines+things) draws red monster & green pickup triangles
+    let am_sprites: Vec<RenderSprite> = [
+        RenderSprite { x: 80.0, y: -120.0, z: 0.0, sprite_name: "POSSA1", flip: false, light_override: -1 },
+        RenderSprite { x: -80.0, y: -120.0, z: 0.0, sprite_name: "STIMA0", flip: false, light_override: -1 }
+    ]
+    let fb_am3 = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, am_sprites, no_wpn, RenderHud {
+        automap_mode: 3
+        automap_zoom: 2.0
+        ..base_hud.clone()
+    }, mut scratch, mut fb_am3)
+    let enemy_tri_px: u64 = 0
+    let item_tri_px: u64 = 0
+    for y in 0..VIEW_H {
+        for x in 0..SCREEN_W {
+            let p = (y * SCREEN_W + x) * 4
+            if fb_am3.rgba[p] == 228 && fb_am3.rgba[p + 1] == 72 { enemy_tri_px += 1 }
+            if fb_am3.rgba[p] == 56 && fb_am3.rgba[p + 1] == 216 { item_tri_px += 1 }
+        }
+    }
+    assert enemy_tri_px > 5
+    assert item_tri_px > 5
+
+    // 4. Save/load roundtrip via get_mapped_linedefs / set_mapped_linedefs preserves automap identically
+    let scratch2 = RenderScratch.new()
+    scratch2.set_mapped_linedefs(mapped)
+    let fb_restored = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], no_wpn, RenderHud {
+        automap_mode: 1
+        automap_zoom: 1.5
+        ..base_hud.clone()
+    }, mut scratch2, mut fb_restored)
+    assert fb_restored.hash_fnv1a() == fb_am1.hash_fnv1a()
+
+    // 5. clear_mapped_linedefs resets all mapped entries to 0
+    scratch2.clear_mapped_linedefs()
+    for m in scratch2.get_mapped_linedefs() {
+        assert m == 0
+    }
+
+    // 6. has_allmap shows unmapped walls in gray (112, 112, 112), while ML_DONTDRAW (128) is hidden in mode 1
+    map.linedefs[0].flags = map.linedefs[0].flags | 128 // South wall ML_DONTDRAW
+    let fb_allmap = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], no_wpn, RenderHud {
+        automap_mode: 1
+        automap_zoom: 1.5
+        has_allmap: true
+        ..base_hud.clone()
+    }, mut scratch2, mut fb_allmap)
+    let gray_px: u64 = 0
+    for y in 0..VIEW_H {
+        for x in 0..SCREEN_W {
+            let p = (y * SCREEN_W + x) * 4
+            if fb_allmap.rgba[p] == 112 && fb_allmap.rgba[p + 1] == 112 && fb_allmap.rgba[p + 2] == 112 {
+                gray_px += 1
+            }
+        }
+    }
+    assert gray_px > 40
+}
+
+test "vanilla SKY1 horizontal orientation matches (viewangle + xtoviewangle[x]) >> 22" {
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else { assert false; return }
+    let map = wad.load_map(midx)?
+    map.sectors[0].ceiling_tex = "F_SKY1"
+    map.sectors[1].ceiling_tex = "F_SKY1"
+    let heights = SectorHeights.from_map(map)
+    heights.ceils[0] = 64.0
+    heights.ceils[1] = 64.0
+
+    let pal = make_identity_palette()
+    let colormaps: Vec<u8> = Vec.with_capacity<u8>(34 * 256)
+    for _ in 0..34 {
+        for c in 0..256 { colormaps.push(c.to_u8()) }
+    }
+    // 256x128 SKY1 where column u has unique color u
+    let sky_px: Vec<u8> = Vec.with_capacity<u8>(256 * 128)
+    let sky_op: Vec<u8> = Vec.filled<u8>(256 * 128, 1)
+    for u in 0..256 {
+        for _ in 0..128 {
+            sky_px.push(u.to_u8())
+        }
+    }
+    let textures: Vec<Texture> = [
+        Texture { name: "SKY1", width: 256, height: 128, pixels: sky_px, opaque: sky_op }
+    ]
+    let tex_index: Map<str, u64> = Map.new()
+    tex_index.insert("SKY1", 0)
+    let assets = AssetStore {
+        palette: pal.clone()
+        palettes: [pal]
+        colormaps
+        has_colormap: true
+        textures
+        tex_index
+        flats: []
+        flat_index: Map.new()
+        sprites: []
+        sprite_index: Map.new()
+        sprite_lookup: Map.new()
+        patches: []
+        patch_index: Map.new()
+        sky_tex: .Some(0)
+    }
+    let weapon = RenderWeapon { sprite_name: "", bob_x: 0.0, bob_y: 0.0, flash_sprite: "" }
+    let hud = RenderHud {
+        health: 100
+        armor: 0
+        ammo: 50
+        weapon: 2
+        keys_mask: 0
+        pain_timer: 0
+        pickup_timer: 0
+        kills: 0
+        total_monsters: 0
+        level_name: "E1M1"
+    }
+    let scratch = RenderScratch.new()
+    let fb = Framebuffer.new()
+    // Facing angle = HALF_PI (90 deg -> u=256 mod 256 = 0 at center):
+    // Left of center (col=80, +angle) has larger sky_angle -> u > 0 (~64)
+    // Right of center (col=240, -angle) has smaller sky_angle -> u < 256 (~192)
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], weapon, hud, mut scratch, mut fb)
+    let u_left = fb.rgba[(10 * SCREEN_W + 80) * 4]
+    let u_right = fb.rgba[(10 * SCREEN_W + 240) * 4]
+    // Vanilla orientation: sky_angle decreases left-to-right, so u_left is near +64..76 and u_right is near 180..192
+    assert u_left > 50 && u_left < 95
+    assert u_right > 165 && u_right < 210
+}
