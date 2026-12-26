@@ -83,8 +83,18 @@ if [ "$MAGIC_HEX" != "0061736d" ]; then
   exit 1
 fi
 
-# Bundle open-source Freedoom Phase 1 (BSD-3-Clause) into web/assets/freedoom1.wad
+# Bundle official DOOM Shareware v1.9 (freely redistributable shareware, SHA-1 verified)
+# and open-source Freedoom Phase 1 (BSD-3-Clause) into web/assets/ at build time
+# without committing multi-MB WAD binaries to git.
 mkdir -p "$ROOT/web/assets"
+if [ ! -s "$ROOT/web/assets/doom1.wad" ]; then
+  if "$ROOT/scripts/fetch-doom-shareware.sh"; then
+    cp "$ROOT/assets/doom1.wad" "$ROOT/web/assets/doom1.wad"
+    echo "Bundled DOOM Shareware v1.9 -> web/assets/doom1.wad"
+  else
+    echo "WARN: Could not fetch doom1.wad; will fall back to Freedoom / demo IWAD" >&2
+  fi
+fi
 if [ ! -s "$ROOT/web/assets/freedoom1.wad" ]; then
   if "$ROOT/scripts/fetch-freedoom.sh"; then
     cp "$ROOT/assets/freedoom1.wad" "$ROOT/web/assets/freedoom1.wad"
@@ -93,8 +103,5 @@ if [ ! -s "$ROOT/web/assets/freedoom1.wad" ]; then
     echo "WARN: Could not fetch freedoom1.wad; web/ will fall back to built-in demo IWAD" >&2
   fi
 fi
-
-# Never ship copyrighted doom1.wad inside web/
-rm -f "$ROOT/web/doom1.wad" "$ROOT/web/assets/doom1.wad"
 
 ls -lh "$ROOT/web/blooddoom.wasm" "$ROOT/web/assets"

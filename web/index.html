@@ -290,7 +290,8 @@
       <span class="tag">Pure Blood · 4:3 CRT · .MUS Audio · 0-import Wasm</span>
     </div>
     <div class="toolbar">
-      <button class="primary" id="btn-freedoom" title="Load open-source Freedoom Phase 1 (freedoom1.wad, BSD-3-Clause)">Freedoom E1M1</button>
+      <button class="primary" id="btn-doom1" title="Load official DOOM Shareware v1.9 (doom1.wad)">DOOM Shareware</button>
+      <button id="btn-freedoom" title="Load open-source Freedoom Phase 1 (freedoom1.wad, BSD-3-Clause)">Freedoom</button>
       <button id="btn-open" title="Open a local IWAD or PWAD .WAD file">Open .WAD</button>
       <button id="btn-demo">Demo</button>
       <button id="btn-save" title="Quicksave game state to browser storage (F6)">Save</button>
@@ -1043,6 +1044,16 @@
       fileInput.click();
     });
 
+    document.getElementById('btn-doom1').addEventListener('click', async () => {
+      unlockAudio();
+      const gen = beginLoadGeneration();
+      setNotice('Loading DOOM Shareware v1.9 (doom1.wad)...');
+      const outcome = await tryFetchWad(['./assets/doom1.wad', './doom1.wad'], 'doom1.wad', gen);
+      if (outcome === 'loaded' || outcome === 'stale' || outcome === 'error') return;
+      setNotice('doom1.wad not served at ./assets/doom1.wad — select a local doom1.wad file:');
+      fileInput.click();
+    });
+
     document.getElementById('btn-freedoom').addEventListener('click', async () => {
       unlockAudio();
       const gen = beginLoadGeneration();
@@ -1252,13 +1263,17 @@
     }
 
     // Boot immediately into built-in demo IWAD so UI/controls are interactive right away,
-    // then fetch open-source Freedoom Phase 1 (BSD-3-Clause) asynchronously with generation
-    // tracking so clicking Demo or dropping a .WAD cancels/discards the startup fetch cleanly.
-    // Users may drag-and-drop or open their own local doom1.wad or any compatible .wad at any time.
+    // then fetch official DOOM Shareware v1.9 (doom1.wad) -> Freedoom Phase 1 asynchronously
+    // with generation tracking so clicking Demo or dropping a .WAD cancels/discards cleanly.
     loadWad(null, 'demo.wad');
     scheduleNext(loopToken);
     const bootGen = beginLoadGeneration();
-    tryFetchWad(['./assets/freedoom1.wad', './freedoom1.wad'], 'freedoom1.wad', bootGen);
+    (async () => {
+      const outcome = await tryFetchWad(['./assets/doom1.wad', './doom1.wad'], 'doom1.wad', bootGen);
+      if (outcome === 'not_found' && bootGen === loadGeneration) {
+        await tryFetchWad(['./assets/freedoom1.wad', './freedoom1.wad'], 'freedoom1.wad', bootGen);
+      }
+    })();
   </script>
 </body>
 </html>
