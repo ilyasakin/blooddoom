@@ -371,3 +371,61 @@ test "textures flats sprites patches colormaps palettes and tall patches decode 
     assert assets.find_patch("STBAR") is .Some(_)
     assert assets.find_patch("STTNUM0") is .Some(_)
 }
+
+test "flat with same name after patch does not corrupt TEXTURE1 and read_le guards bounds" {
+    // Wall patch "STEP1" (4x4, pixel values starting at 77)
+    let step_patch = build_simple_patch(4, 4, 0, 0, 0, 77, 4)
+    // Raw 4096-byte flat ALSO named "STEP1" appearing AFTER the patch in WAD directory
+    let step_flat = Vec.filled<u8>(4096, 19)
+
+    let pnames_b = std.bytes.Bytes.new()
+    pnames_b.push_u32_le(1)
+    for i in 0..8 {
+        if i < 5 { pnames_b.push_byte("STEP1".byte(i)) } else { pnames_b.push_byte(0) }
+    }
+
+    let t1 = std.bytes.Bytes.new()
+    t1.push_u32_le(1)
+    t1.push_u32_le(8)
+    for i in 0..8 {
+        if i < 5 { t1.push_byte("STEP1".byte(i)) } else { t1.push_byte(0) }
+    }
+    t1.push_u32_le(0)
+    t1.push_u16_le(4)
+    t1.push_u16_le(4)
+    t1.push_u32_le(0)
+    t1.push_u16_le(1)
+    t1.push_u16_le(0)
+    t1.push_u16_le(0)
+    t1.push_u16_le(0) // PNAMES[0] = "STEP1"
+    t1.push_u16_le(1)
+    t1.push_u16_le(0)
+
+    let entries: Vec<(str, Vec<u8>)> = [
+        ("PNAMES", std.bytes.Bytes.into_vec(move pnames_b)),
+        ("TEXTURE1", std.bytes.Bytes.into_vec(move t1)),
+        ("P_START", []),
+        ("STEP1", step_patch),
+        ("P_END", []),
+        ("F_START", []),
+        ("STEP1", step_flat),
+        ("F_END", [])
+    ]
+    let wad = parse_wad(build_synthetic_wad(entries))?
+    let assets = AssetStore.from_wad(wad)
+
+    let .Some(tid) = assets.find_texture("STEP1") else { assert false; return }
+    let tex = assets.textures[tid]
+    assert tex.is_opaque(0, 0) && tex.pixel(0, 0) == 77
+    assert tex.is_opaque(3, 3) && tex.pixel(3, 3) == 83
+
+    let .Some(fid) = assets.find_flat("STEP1") else { assert false; return }
+    assert assets.flats[fid].pixel(0, 0) == 19
+
+    // Bounds-safe read_u16_le / read_u32_le on short/out-of-range slices
+    let tiny: Vec<u8> = [42]
+    assert read_u16_le(tiny, 0) == 0
+    assert read_u16_le(tiny, 100) == 0
+    assert read_u32_le(tiny, 0) == 0
+    assert read_u32_le(tiny, 100) == 0
+}

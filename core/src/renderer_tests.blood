@@ -699,3 +699,422 @@ test "switch partner lookup, dynamic sector lights, and 8-tic texture and flat a
     render_frame_ex(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, lights_norm, sw_on, [], weapon, hud0, mut scratch, mut fb_sw)
     assert fb_sw.hash_fnv1a() != fb_t0.hash_fnv1a()
 }
+
+test "sky-to-sky portal step-up preserves back geometry and 128px sky has no bottom wrap seam" {
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else { assert false; return }
+    let map = wad.load_map(midx)?
+
+    // Both sectors use F_SKY1 ceiling; sector 0 is lower (96) looking into taller sky sector 1 (160)
+    map.sectors[0].ceiling_tex = "F_SKY1"
+    map.sectors[1].ceiling_tex = "F_SKY1"
+    let heights = SectorHeights.from_map(map)
+    heights.ceils[0] = 96.0
+    heights.ceils[1] = 160.0
+
+    let pal = make_identity_palette()
+    let colormaps: Vec<u8> = Vec.with_capacity<u8>(34 * 256)
+    for _ in 0..34 {
+        for c in 0..256 {
+            colormaps.push(c.to_u8())
+        }
+    }
+
+    // 256x128 SKY1 where row y has unique color (10 + y) so top (10) vs bottom (137) is distinguishable
+    let sky_px: Vec<u8> = Vec.with_capacity<u8>(256 * 128)
+    let sky_op: Vec<u8> = Vec.filled<u8>(256 * 128, 1)
+    for _ in 0..256 {
+        for y in 0..128 {
+            sky_px.push((10 + y).to_u8())
+        }
+    }
+    let textures: Vec<Texture> = [
+        make_solid_tex("STARTAN3", 64, 64, 50),
+        make_solid_tex("STEPTOP", 64, 64, 70),
+        make_solid_tex("STEP2", 64, 64, 90),
+        make_solid_tex("REDWALL", 64, 64, 210),
+        Texture { name: "SKY1", width: 256, height: 128, pixels: sky_px, opaque: sky_op }
+    ]
+    let tex_index: Map<str, u64> = Map.new()
+    tex_index.insert("STARTAN3", 0)
+    tex_index.insert("STEPTOP", 1)
+    tex_index.insert("STEP2", 2)
+    tex_index.insert("REDWALL", 3)
+    tex_index.insert("SKY1", 4)
+
+    let assets = AssetStore {
+        palette: pal.clone()
+        palettes: [pal]
+        colormaps
+        has_colormap: true
+        textures
+        tex_index
+        flats: []
+        flat_index: Map.new()
+        sprites: []
+        sprite_index: Map.new()
+        sprite_lookup: Map.new()
+        patches: []
+        patch_index: Map.new()
+        sky_tex: .Some(4)
+    }
+
+    let weapon = RenderWeapon { sprite_name: "", bob_x: 0.0, bob_y: 0.0, flash_sprite: "" }
+    let hud = RenderHud {
+        health: 100
+        armor: 0
+        ammo: 50
+        weapon: 2
+        keys_mask: 0
+        pain_timer: 0
+        pickup_timer: 0
+        kills: 0
+        total_monsters: 0
+        level_name: "E1M1"
+    }
+    let scratch = RenderScratch.new()
+    let fb = Framebuffer.new()
+
+    // Viewer at (90, -160) looking North (+Y) through portal (y=128, dist=288) into north chamber back wall (y=384, dist=544).
+    // Front sky z=96 projects to y = 84 - (96-41)*(160/288) = 53.4.
+    // Back REDWALL top z=160 projects to y = 84 - (160-41)*(160/544) = 49.0 (ABOVE y=53!).
+    // With authentic sky_hack, REDWALL pixels (210) MUST be visible at y=50..52 instead of clipped by front sky!
+    render_frame_full(map, assets, 90.0, -160.0, 41.0, HALF_PI, heights, [], weapon, hud, mut scratch, mut fb)
+    let p_wall_above = (51 * SCREEN_W + 160) * 4
+    assert fb.rgba[p_wall_above] == 210
+
+    // Sky at top row y=0 maps to ty=16 -> color 10+16 = 26
+    assert fb.rgba[(0 * SCREEN_W + 160) * 4] == 26
+
+    // Lower back sky ceiling below eye_z (b_ceil = 0, closed sky horizon) so sky reaches below y=112:
+    // verify NO wrap-to-top-of-sky seam (y=115 must clamp to ty=127 -> color 137, NOT wrap to ty=3 -> color 13)
+    heights.floors[1] = 0.0
+    heights.ceils[1] = 0.0
+    let fb_lowsky = Framebuffer.new()
+    render_frame_full(map, assets, 90.0, 60.0, 41.0, HALF_PI, heights, [], weapon, hud, mut scratch, mut fb_lowsky)
+    // At dist = 128 - 60 = 68, z=0 projects to y = 84 + 41*(160/68) = 180 -> clamped to 168 (sky covers y=0..167)
+    assert fb_lowsky.rgba[(84 * SCREEN_W + 160) * 4] == 110  // HORIZON (y=84) -> ty=100 -> 10+100=110
+    assert fb_lowsky.rgba[(120 * SCREEN_W + 160) * 4] == 137 // clamped bottom ty=127 -> 10+127=137 (no wrap!)
+}
+
+test "missing portal upper/lower tex, eye-at-ceiling/floor, and non-POT 24x72 wall have zero HOM" {
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else { assert false; return }
+    let map = wad.load_map(midx)?
+
+    // Remove upper & lower textures on the 2-sided portal (sidedefs 3 & 4) to test untextured portal steps
+    map.sidedefs[3].upper_tex = "-"
+    map.sidedefs[3].lower_tex = "-"
+    map.sidedefs[4].upper_tex = "-"
+    map.sidedefs[4].lower_tex = "-"
+    // Set non-POT 24x72 wall texture with ML_DONTPEGBOTTOM and non-zero x/y offsets on main hall walls
+    map.sidedefs[0].x_offset = -13
+    map.sidedefs[0].y_offset = 19
+    map.linedefs[0].flags = map.linedefs[0].flags | 16
+
+    let pal = make_identity_palette()
+    let colormaps: Vec<u8> = Vec.with_capacity<u8>(34 * 256)
+    for _ in 0..34 {
+        for c in 0..256 {
+            colormaps.push(c.to_u8())
+        }
+    }
+    // 24x72 non-power-of-two texture (classic DOOR1/AASTINKY dimensions)
+    let npot_px: Vec<u8> = Vec.with_capacity<u8>(24 * 72)
+    let npot_op: Vec<u8> = Vec.filled<u8>(24 * 72, 1)
+    for x in 0..24 {
+        for y in 0..72 {
+            npot_px.push(((20 + x * 3 + y) % 200).to_u8())
+        }
+    }
+    let textures: Vec<Texture> = [
+        Texture { name: "STARTAN3", width: 24, height: 72, pixels: npot_px, opaque: npot_op },
+        make_solid_tex("REDWALL", 64, 64, 150)
+    ]
+    let tex_index: Map<str, u64> = Map.new()
+    tex_index.insert("STARTAN3", 0)
+    tex_index.insert("REDWALL", 1)
+
+    let flats: Vec<Flat> = [
+        Flat { name: "FLOOR4_8", pixels: Vec.filled<u8>(4096, 60) },
+        Flat { name: "CEIL3_5", pixels: Vec.filled<u8>(4096, 40) }
+    ]
+    let flat_index: Map<str, u64> = Map.new()
+    flat_index.insert("FLOOR4_8", 0)
+    flat_index.insert("CEIL3_5", 1)
+
+    let assets = AssetStore {
+        palette: pal.clone()
+        palettes: [pal]
+        colormaps
+        has_colormap: true
+        textures
+        tex_index
+        flats
+        flat_index
+        sprites: []
+        sprite_index: Map.new()
+        sprite_lookup: Map.new()
+        patches: []
+        patch_index: Map.new()
+        sky_tex: .None
+    }
+
+    let heights = SectorHeights.from_map(map)
+    heights.ceils[1] = 96.0 // lower back ceiling (upper step with "-")
+    heights.floors[1] = 24.0 // raised back floor (lower step with "-")
+
+    let weapon = RenderWeapon { sprite_name: "", bob_x: 0.0, bob_y: 0.0, flash_sprite: "" }
+    let hud = RenderHud {
+        health: 100
+        armor: 0
+        ammo: 50
+        weapon: 2
+        keys_mask: 0
+        pain_timer: 0
+        pickup_timer: 0
+        kills: 0
+        total_monsters: 0
+        level_name: "E1M1"
+    }
+    let scratch = RenderScratch.new()
+
+    // Test 1: Untextured portal step + non-POT 24x72 texture leaves ZERO sentinel magenta pixels
+    let fb = Framebuffer.new()
+    for y in 0..VIEW_H {
+        for x in 0..SCREEN_W {
+            fb.set_pixel(x, y, 255, 0, 255)
+        }
+    }
+    render_frame_full(map, assets, 90.0, -160.0, 41.0, HALF_PI, heights, [], weapon, hud, mut scratch, mut fb)
+    for y in 0..VIEW_H {
+        for x in 0..SCREEN_W {
+            let p = (y * SCREEN_W + x) * 4
+            assert !(fb.rgba[p] == 255 && fb.rgba[p + 1] == 0 && fb.rgba[p + 2] == 255)
+        }
+    }
+
+    // Test 2: Eye at ceiling (closing door) and eye at floor (death drop) leave ZERO sentinel HOM pixels
+    let test_eyes: Vec<f64> = [128.0, 129.0, 0.0, -1.0]
+    for test_eye in test_eyes {
+        for y in 0..VIEW_H {
+            for x in 0..SCREEN_W {
+                fb.set_pixel(x, y, 255, 0, 255)
+            }
+        }
+        render_frame_full(map, assets, 90.0, -160.0, test_eye, HALF_PI, heights, [], weapon, hud, mut scratch, mut fb)
+        for y in 0..VIEW_H {
+            for x in 0..SCREEN_W {
+                let p = (y * SCREEN_W + x) * 4
+                assert !(fb.rgba[p] == 255 && fb.rgba[p + 1] == 0 && fb.rgba[p + 2] == 255)
+            }
+        }
+    }
+}
+
+test "near sprite, auto-flip dual rotation, masked midtex interleaving, and STBAR edge cases" {
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else { assert false; return }
+    let map = wad.load_map(midx)?
+
+    // Put a masked middle texture ("MIDFENCE") on the 2-sided portal (sidedef 3)
+    map.sidedefs[3].middle_tex = "MIDFENCE"
+
+    let pal = make_identity_palette()
+    let colormaps: Vec<u8> = Vec.with_capacity<u8>(34 * 256)
+    for _ in 0..34 {
+        for c in 0..256 {
+            colormaps.push(c.to_u8())
+        }
+    }
+
+    // Masked fence texture: solid color 130 across the middle rows, transparent elsewhere
+    let fence_px = Vec.filled<u8>(64 * 64, 130)
+    let fence_op = Vec.filled<u8>(64 * 64, 1)
+    let textures: Vec<Texture> = [
+        make_solid_tex("STARTAN3", 64, 64, 50),
+        make_solid_tex("REDWALL", 64, 64, 70),
+        Texture { name: "MIDFENCE", width: 64, height: 64, pixels: fence_px, opaque: fence_op }
+    ]
+    let tex_index: Map<str, u64> = Map.new()
+    tex_index.insert("STARTAN3", 0)
+    tex_index.insert("REDWALL", 1)
+    tex_index.insert("MIDFENCE", 2)
+
+    // Asymmetric dual-rotation sprite POSSA2A8 (left half 210, right half 90)
+    let spr_px: Vec<u8> = Vec.with_capacity<u8>(16 * 32)
+    let spr_op: Vec<u8> = Vec.filled<u8>(16 * 32, 1)
+    for x in 0..16 {
+        for _ in 0..32 {
+            spr_px.push(if x < 8 { 210 } else { 90 })
+        }
+    }
+    let sprites_store: Vec<Patch> = [
+        Patch { name: "POSSA2A8", width: 16, height: 32, left_offset: 8, top_offset: 32, pixels: spr_px, opaque: spr_op },
+        make_solid_patch("FRONT1", 16, 32, 8, 32, 245),
+        make_solid_patch("BACK1", 16, 32, 8, 32, 195)
+    ]
+    let sprite_index: Map<str, u64> = Map.new()
+    sprite_index.insert("POSSA2A8", 0)
+    sprite_index.insert("FRONT1", 1)
+    sprite_index.insert("BACK1", 2)
+    let sprite_lookup: Map<str, SpriteRef> = Map.new()
+    sprite_lookup.insert("POSSA2", SpriteRef { id: 0, flip: false })
+    sprite_lookup.insert("POSSA8", SpriteRef { id: 0, flip: true })
+
+    // STBAR with doom1-style narrow STTNUM1 (w=11, lo=-1) vs STTNUM0 (w=14, lo=0) and all 5 face brackets + dead
+    let patches: Vec<Patch> = []
+    let patch_index: Map<str, u64> = Map.new()
+    patch_index.insert("STBAR", patches.len())
+    patches.push(make_solid_patch("STBAR", 320, 32, 0, 0, 80))
+    for d in 0..10 {
+        patch_index.insert("STTNUM$d", patches.len())
+        if d == 1 {
+            patches.push(make_solid_patch("STTNUM1", 11, 16, -1, 0, 181))
+        } else {
+            patches.push(make_solid_patch("STTNUM$d", 14, 16, 0, 0, (180 + d).to_u8()))
+        }
+    }
+    for b in 0..5 {
+        patch_index.insert("STFST${b}1", patches.len())
+        patches.push(make_solid_patch("STFST${b}1", 24, 29, 0, 0, (150 + b).to_u8()))
+    }
+    patch_index.insert("STFDEAD0", patches.len())
+    patches.push(make_solid_patch("STFDEAD0", 24, 31, 0, 0, 140))
+
+    let assets = AssetStore {
+        palette: pal.clone()
+        palettes: [pal]
+        colormaps
+        has_colormap: true
+        textures
+        tex_index
+        flats: []
+        flat_index: Map.new()
+        sprites: sprites_store
+        sprite_index
+        sprite_lookup
+        patches
+        patch_index
+        sky_tex: .None
+    }
+
+    let heights = SectorHeights.from_map(map)
+    heights.floors[1] = 0.0
+    heights.ceils[1] = 128.0
+    let weapon = RenderWeapon { sprite_name: "", bob_x: 0.0, bob_y: 0.0, flash_sprite: "" }
+    let hud = RenderHud {
+        health: 100
+        armor: 200
+        ammo: -1 // Fist: AMMO must stay blank!
+        weapon: 1
+        keys_mask: 0
+        pain_timer: 0
+        pickup_timer: 0
+        kills: 0
+        total_monsters: 0
+        level_name: "E1M1"
+    }
+    let scratch = RenderScratch.new()
+
+    // 1. Auto-flip via sprite_lookup: "POSSA8" (flip=false) MUST differ from "POSSA2" (flip=false)
+    let fb_r2 = Framebuffer.new()
+    let fb_r8 = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [
+        RenderSprite { x: 0.0, y: -90.0, z: 0.0, sprite_name: "POSSA2", flip: false, light_override: 255 }
+    ], weapon, hud, mut scratch, mut fb_r2)
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [
+        RenderSprite { x: 0.0, y: -90.0, z: 0.0, sprite_name: "POSSA8", flip: false, light_override: 255 }
+    ], weapon, hud, mut scratch, mut fb_r8)
+    assert fb_r2.hash_fnv1a() != fb_r8.hash_fnv1a()
+
+    // 2. Extreme near sprite (cam_z = 4.5) + NaN sprite must not crash or overflow
+    let nan = 0.0 / 0.0
+    let fb_near = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [
+        RenderSprite { x: 0.0, y: -155.5, z: 25.0, sprite_name: "FRONT1", flip: false, light_override: 255 },
+        RenderSprite { x: nan, y: nan, z: 25.0, sprite_name: "FRONT1", flip: false, light_override: 255 }
+    ], weapon, hud, mut scratch, mut fb_near)
+    assert fb_near.rgba[(84 * SCREEN_W + 160) * 4] == 245
+
+    // 3. Masked middle texture interleaving at y=128:
+    //    BACK1 at y=170 (behind fence) is occluded by fence (130), while FRONT1 at y=90 (in front of fence) draws OVER fence (245)!
+    let fb_mid = Framebuffer.new()
+    render_frame_full(map, assets, 90.0, 0.0, 96.0, HALF_PI, heights, [
+        RenderSprite { x: 90.0, y: 170.0, z: 70.0, sprite_name: "BACK1", flip: false, light_override: 255 },
+        RenderSprite { x: 80.0, y: 90.0, z: 70.0, sprite_name: "FRONT1", flip: false, light_override: 255 }
+    ], weapon, hud, mut scratch, mut fb_mid)
+    // Center column (x=160) sees fence (130) covering BACK1 (195)
+    assert fb_mid.rgba[(84 * SCREEN_W + 160) * 4] == 130
+    // Left-shifted FRONT1 (x=80, dx=-10, cam_z=90 -> sx = 160 - 10*160/90 = 142) draws OVER fence!
+    assert fb_mid.rgba[(84 * SCREEN_W + 142) * 4] == 245
+
+    // 4. STBAR checks on fb_r2 (health=100, armor=200, ammo=-1):
+    //    - AMMO box stays STBAR background (80) because ammo == -1 (Fist)
+    assert fb_r2.rgba[(175 * SCREEN_W + 35) * 4] == 80
+    //    - HEALTH=100 with fixed STTNUM0 width=14: '0' at [76,90), '0' at [62,76), '1' (w=11, lo=-1) at [49,60) -> ZERO overlap at x=61!
+    assert fb_r2.rgba[(175 * SCREEN_W + 52) * 4] == 181 // '1'
+    assert fb_r2.rgba[(175 * SCREEN_W + 61) * 4] == 80  // clean gap before '0' (no overlap!)
+    assert fb_r2.rgba[(175 * SCREEN_W + 65) * 4] == 180 // '0'
+    //    - ARMOR=200: '2' at [179,193), '0' at [193,207), '0' at [207,221)
+    assert fb_r2.rgba[(175 * SCREEN_W + 185) * 4] == 182 // '2'
+
+    // 5. All STBAR face health brackets (200->0, 85->0, 65->1, 45->2, 25->3, 10->4, -10->dead & clamped 0)
+    let expected_faces: Vec<(i32, u8)> = [
+        (200, 150), (80, 150), (79, 151), (60, 151), (59, 152), (40, 152), (39, 153), (20, 153), (19, 154), (1, 154), (0, 140), (-15, 140)
+    ]
+    for ef in expected_faces {
+        let h_case = RenderHud { health: ef.0, ammo: 0, ..hud.clone() }
+        let fb_f = Framebuffer.new()
+        render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], weapon, h_case, mut scratch, mut fb_f)
+        assert fb_f.rgba[(175 * SCREEN_W + 150) * 4] == ef.1
+        // ammo == 0 MUST draw '0' (180), unlike ammo == -1
+        assert fb_f.rgba[(175 * SCREEN_W + 35) * 4] == 180
+        if ef.0 < 0 {
+            // Negative health clamped to 0 (no minus sign, draws '0' at [76,90))
+            assert fb_f.rgba[(175 * SCREEN_W + 80) * 4] == 180
+        }
+    }
+}
+
+test "cyclic malformed BSP nodes and extreme/NaN math inputs terminate safely" {
+    let nan = 0.0 / 0.0
+    assert det_sqrt(nan) == 0.0
+    assert det_sqrt(-5.0) == 0.0
+    let w_huge = wrap_angle(1000000.0)
+    assert w_huge >= -PI && w_huge <= PI
+    assert wrap_angle(nan) == 0.0
+
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else { assert false; return }
+    let map = wad.load_map(midx)?
+    // Corrupt root BSP node into a self-cycle!
+    let root = map.nodes.len() - 1
+    map.nodes[root].right_child = root.to_u16()
+    map.nodes[root].left_child = root.to_u16()
+
+    assert point_to_subsector(map, 0.0, -160.0) is .None
+    let order: Vec<u64> = []
+    traverse_bsp_order(map, 0.0, -160.0, 0.0, 1.0, mut order)
+
+    let assets = AssetStore.empty()
+    let heights = SectorHeights.from_map(map)
+    let weapon = RenderWeapon { sprite_name: "", bob_x: 0.0, bob_y: 0.0, flash_sprite: "" }
+    let hud = RenderHud {
+        health: 100
+        armor: 0
+        ammo: 50
+        weapon: 2
+        keys_mask: 0
+        pain_timer: 0
+        pickup_timer: 0
+        kills: 0
+        total_monsters: 0
+        level_name: "E1M1"
+    }
+    let scratch = RenderScratch.new()
+    let fb = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], weapon, hud, mut scratch, mut fb)
+    // NaN camera inputs must also return cleanly without trapping
+    render_frame_full(map, assets, nan, nan, nan, nan, heights, [], weapon, hud, mut scratch, mut fb)
+}

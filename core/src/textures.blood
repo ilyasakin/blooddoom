@@ -162,10 +162,22 @@ pub fn AssetStore.empty() -> AssetStore {
 /// Decodes all palettes, colormaps, wall textures, flats, sprites, and HUD patches from a `WadFile`.
 /// Handles missing lumps gracefully (e.g., built-in demo WAD without textures/flats/sprites/STBAR).
 pub fn AssetStore.from_wad(w: WadFile) -> AssetStore {
-    // Build O(1) lump name -> lump index lookup once (last occurrence wins for PWAD overrides)
+    // Build O(1) lump name -> lump index lookups once (last occurrence wins for PWAD overrides).
+    // Keep wall patches isolated from F_START..F_END raw 4096B flats (e.g. DOOM2 STEP1/STEP2 collisions).
     let lump_map: Map<str, u64> = Map.new()
+    let patch_lump_map: Map<str, u64> = Map.new()
+    let in_flats = false
     for i in 0..w.lumps.len() {
-        lump_map.insert(w.lumps[i].name.clone(), i)
+        let lname = w.lumps[i].name
+        if lname == "F_START" || lname == "FF_START" {
+            in_flats = true
+        } else if lname == "F_END" || lname == "FF_END" {
+            in_flats = false
+        }
+        lump_map.insert(lname.clone(), i)
+        if !in_flats {
+            patch_lump_map.insert(lname.clone(), i)
+        }
     }
 
     // 1. PLAYPAL (up to 14 x 256 RGB palettes)
@@ -181,10 +193,10 @@ pub fn AssetStore.from_wad(w: WadFile) -> AssetStore {
     let pnames = load_pnames(w, lump_map)
     if !pnames.is_empty() {
         if lump_map.lookup("TEXTURE1") is .Some(t1_idx) {
-            load_texture_lump(w, t1_idx, pnames, lump_map, mut textures, mut tex_index)
+            load_texture_lump(w, t1_idx, pnames, patch_lump_map, mut textures, mut tex_index)
         }
         if lump_map.lookup("TEXTURE2") is .Some(t2_idx) {
-            load_texture_lump(w, t2_idx, pnames, lump_map, mut textures, mut tex_index)
+            load_texture_lump(w, t2_idx, pnames, patch_lump_map, mut textures, mut tex_index)
         }
     }
 
@@ -485,8 +497,8 @@ pub fn AssetStore.resolve_map(assets: AssetStore, map: MapData) -> MapAssets {
             .Some(id) => id.to_i32()
             .None => -1
         }
-        let is_sky_ceil = sec.ceiling_tex == "F_SKY1"
-        let is_sky_floor = sec.floor_tex == "F_SKY1"
+        let is_sky_ceil = sec.ceiling_tex == "F_SKY1" || to_upper_ascii(sec.ceiling_tex) == "F_SKY1"
+        let is_sky_floor = sec.floor_tex == "F_SKY1" || to_upper_ascii(sec.floor_tex) == "F_SKY1"
         sector_flats.push(SectorFlatIds {
             floor_flat
             ceiling_flat
@@ -558,6 +570,9 @@ priv fn blit_patch_columns(
     mut opaque: Vec<u8>
 ) -> () {
     if end < start + 8 || end > bytes.len() {
+        return
+    }
+    if dest_w == 0 || dest_h == 0 || pixels.len() < dest_w * dest_h || opaque.len() < dest_w * dest_h {
         return
     }
     let pw = read_u16_le(bytes, start).to_u64()
