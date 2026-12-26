@@ -1,5 +1,6 @@
 .blood/
 dist/
 web/blooddoom.wasm
+assets/*.wad
 *.ppm
 .DS_Store
