@@ -540,7 +540,7 @@ class DoomMusicSequencer {
     this.guitarIn.gain.value = 0.72;
     this.guitarDrive = ctx.createWaveShaper();
     this.guitarDrive.curve = makeDistortionCurve(14);
-    this.guitarDrive.oversample = '2x';
+    this.guitarDrive.oversample = 'none';
     this.guitarCabLow = ctx.createBiquadFilter();
     this.guitarCabLow.type = 'lowpass';
     this.guitarCabLow.frequency.value = 3100;
@@ -569,7 +569,24 @@ class DoomMusicSequencer {
     this.drumBus.gain.value = 0.92;
     this.drumBus.connect(this.dest);
 
-    this.maxVoices = 32;
+    // Pre-allocated per-channel stereo panners (avoids allocating StereoPannerNode per note!)
+    this.chGuitarPanners = [];
+    this.chCleanPanners = [];
+    for (let i = 0; i < 16; i++) {
+      if (ctx.createStereoPanner) {
+        const gp = ctx.createStereoPanner();
+        gp.connect(this.guitarIn);
+        this.chGuitarPanners.push(gp);
+        const cp = ctx.createStereoPanner();
+        cp.connect(this.cleanBus);
+        this.chCleanPanners.push(cp);
+      } else {
+        this.chGuitarPanners.push(this.guitarIn);
+        this.chCleanPanners.push(this.cleanBus);
+      }
+    }
+
+    this.maxVoices = 24;
     this.voices = [];
     this.channels = this._makeChannels();
 
@@ -579,8 +596,9 @@ class DoomMusicSequencer {
     this.timerId = null;
     this.eventIdx = 0;
     this.loopStartTime = 0;
-    this.lookaheadSec = 0.14;
-    this.scheduleIntervalMs = 25;
+    this.lookaheadSec = 0.35;
+    this.scheduleIntervalMs = 40;
+    this.lastScheduleMs = 0;
   }
 
   _makeChannels() {
@@ -600,6 +618,18 @@ class DoomMusicSequencer {
 
   _resetChannels() {
     this.channels = this._makeChannels();
+    const t = this.ctx.currentTime;
+    for (let i = 0; i < 16; i++) {
+      if (this.chGuitarPanners[i].pan) this.chGuitarPanners[i].pan.setValueAtTime(0, t);
+      if (this.chCleanPanners[i].pan) this.chCleanPanners[i].pan.setValueAtTime(0, t);
+    }
+  }
+
+  pump(nowMs) {
+    if (!this.playing) return;
+    if (nowMs - this.lastScheduleMs >= 30) {
+      this._schedule();
+    }
   }
 
   loadAndPlay(track, trackName) {
@@ -630,9 +660,10 @@ class DoomMusicSequencer {
 
   _schedule() {
     if (!this.playing || !this.track) return;
+    this.lastScheduleMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (this.ctx.state !== 'running') {
       // Hold timeline while suspended so we don't fire a storm of catch-up events
-      this.loopStartTime = this.ctx.currentTime + 0.05;
+      this.loopStartTime = this.ctx.currentTime + 0.06;
       this.eventIdx = 0;
       return;
     }
@@ -640,7 +671,7 @@ class DoomMusicSequencer {
     const now = this.ctx.currentTime;
     // If tab was backgrounded and loopStartTime fell far behind, re-anchor cleanly
     if (now - (this.loopStartTime + this.track.durationSec) > 0.5) {
-      this.loopStartTime = now + 0.04;
+      this.loopStartTime = now + 0.06;
       this.eventIdx = 0;
       this._allNotesOff(now);
     }
@@ -663,7 +694,7 @@ class DoomMusicSequencer {
       if (evTime > horizon) break;
 
       this.eventIdx++;
-      const t = Math.max(now + 0.002, evTime);
+      const t = Math.max(now + 0.005, evTime);
 
       if (ev.type === 'end') {
         this.loopStartTime += Math.max(0.1, ev.timeSec || this.track.durationSec);
@@ -695,8 +726,13 @@ class DoomMusicSequencer {
       ch.program = ev.patch;
     } else if (ev.type === 'controller') {
       if (ev.controller === 3) ch.volume = ev.value / 127;
-      else if (ev.controller === 4) ch.pan = Math.max(-1, Math.min(1, (ev.value - 64) / 64));
-      else if (ev.controller === 5) ch.expression = ev.value / 127;
+      else if (ev.controller === 4) {
+        ch.pan = Math.max(-1, Math.min(1, (ev.value - 64) / 64));
+        const gp = this.chGuitarPanners[ev.channel];
+        const cp = this.chCleanPanners[ev.channel];
+        if (gp && gp.pan) gp.pan.setValueAtTime(ch.pan, t);
+        if (cp && cp.pan) cp.pan.setValueAtTime(ch.pan, t);
+      } else if (ev.controller === 5) ch.expression = ev.value / 127;
       else if (ev.controller === 8) {
         ch.sustain = ev.value >= 64;
         if (!ch.sustain) {
@@ -757,14 +793,24 @@ class DoomMusicSequencer {
     }
   }
 
+  _holdGainAt(param, t) {
+    if (typeof param.cancelAndHoldAtTime === 'function') {
+      param.cancelAndHoldAtTime(t);
+    } else {
+      param.cancelScheduledValues(t);
+      param.setValueAtTime(Math.max(0.0001, param.value), t);
+    }
+  }
+
   _releaseVoice(v, t, overrideRel = null) {
     if (v.released) return;
     v.released = true;
     const rel = overrideRel !== null ? overrideRel : v.releaseSec;
+    const fadeSec = Math.max(0.012, rel);
     try {
-      v.env.gain.cancelScheduledValues(t);
-      v.env.gain.setTargetAtTime(0.0001, t, Math.max(0.004, rel * 0.35));
-      const stopAt = t + rel + 0.04;
+      this._holdGainAt(v.env.gain, t);
+      v.env.gain.linearRampToValueAtTime(0.0001, t + fadeSec);
+      const stopAt = t + fadeSec + 0.015;
       v.endAt = stopAt;
       for (const item of v.oscs) {
         item.osc.stop(stopAt);
@@ -776,12 +822,12 @@ class DoomMusicSequencer {
 
   _killVoiceNow(v, t) {
     v.released = true;
-    v.endAt = t + 0.015;
+    v.endAt = t + 0.018;
     try {
-      v.env.gain.cancelScheduledValues(t);
-      v.env.gain.setTargetAtTime(0.0001, t, 0.004);
+      this._holdGainAt(v.env.gain, t);
+      v.env.gain.linearRampToValueAtTime(0.0001, t + 0.012);
       for (const item of v.oscs) {
-        item.osc.stop(t + 0.02);
+        item.osc.stop(t + 0.016);
       }
     } catch (_) { /* ignore */ }
   }
@@ -988,31 +1034,42 @@ class DoomMusicSequencer {
     const g2 = this.ctx.createGain();
     g2.gain.value = spec.mix2;
 
-    const filt = this.ctx.createBiquadFilter();
-    filt.type = 'lowpass';
-    filt.frequency.setValueAtTime(spec.filterPeakHz, t);
-    filt.frequency.exponentialRampToValueAtTime(Math.max(120, spec.filterHz), t + spec.decay);
-    filt.Q.value = spec.bus === 'guitar' ? 1.2 : 0.8;
-
     const env = this.ctx.createGain();
     env.gain.setValueAtTime(0.0001, t);
     env.gain.linearRampToValueAtTime(amp, t + spec.attack);
     env.gain.exponentialRampToValueAtTime(Math.max(0.0002, amp * spec.sustain), t + spec.attack + spec.decay);
 
-    osc1.connect(filt);
-    osc2.connect(g2);
-    g2.connect(filt);
-    filt.connect(env);
-
-    const targetBus = spec.bus === 'guitar' ? this.guitarIn : this.cleanBus;
-    if (this.ctx.createStereoPanner && Math.abs(ch.pan) > 0.05) {
-      const panner = this.ctx.createStereoPanner();
-      panner.pan.setValueAtTime(ch.pan, t);
-      env.connect(panner);
-      panner.connect(targetBus);
+    let filt = null;
+    if (spec.bus === 'guitar') {
+      // Guitar bus already has shared cabinet mid/lowpass filters — skip redundant per-note BiquadFilter
+      osc1.connect(env);
+      osc2.connect(g2);
+      g2.connect(env);
     } else {
-      env.connect(targetBus);
+      filt = this.ctx.createBiquadFilter();
+      filt.type = 'lowpass';
+      filt.frequency.setValueAtTime(spec.filterPeakHz, t);
+      filt.frequency.exponentialRampToValueAtTime(Math.max(120, spec.filterHz), t + spec.decay);
+      filt.Q.value = 0.8;
+      osc1.connect(filt);
+      osc2.connect(g2);
+      g2.connect(filt);
+      filt.connect(env);
     }
+
+    const targetBus = spec.bus === 'guitar' ? this.chGuitarPanners[channel] : this.chCleanPanners[channel];
+    env.connect(targetBus);
+
+    // Disconnect dead voice nodes immediately on end so the audio thread stays lean
+    osc1.onended = () => {
+      try {
+        osc1.disconnect();
+        osc2.disconnect();
+        g2.disconnect();
+        if (filt) filt.disconnect();
+        env.disconnect();
+      } catch (_) { /* ignore */ }
+    };
 
     const maxDur = 6.0;
     osc1.start(t);
@@ -1046,10 +1103,12 @@ class DoomMusicSequencer {
       osc.type = 'sine';
       osc.frequency.setValueAtTime(148, t);
       osc.frequency.exponentialRampToValueAtTime(42, t + 0.095);
-      g.gain.setValueAtTime(gain * 1.15, t);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(gain * 1.15, t + 0.002);
       g.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
       osc.connect(g);
       g.connect(this.drumBus);
+      osc.onended = () => { try { osc.disconnect(); g.disconnect(); } catch (_) {} };
       osc.start(t);
       osc.stop(t + 0.18);
       // Punchy beater click
@@ -1065,10 +1124,12 @@ class DoomMusicSequencer {
       osc.type = 'triangle';
       osc.frequency.setValueAtTime(195, t);
       osc.frequency.exponentialRampToValueAtTime(115, t + 0.07);
-      g.gain.setValueAtTime(gain * 0.65, t);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(gain * 0.65, t + 0.002);
       g.gain.exponentialRampToValueAtTime(0.0001, t + 0.11);
       osc.connect(g);
       g.connect(this.drumBus);
+      osc.onended = () => { try { osc.disconnect(); g.disconnect(); } catch (_) {} };
       osc.start(t);
       osc.stop(t + 0.13);
       return;
@@ -1090,10 +1151,12 @@ class DoomMusicSequencer {
       osc.type = 'triangle';
       osc.frequency.setValueAtTime(f0, t);
       osc.frequency.exponentialRampToValueAtTime(f0 * 0.58, t + 0.18);
-      g.gain.setValueAtTime(gain * 0.85, t);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(gain * 0.85, t + 0.002);
       g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
       osc.connect(g);
       g.connect(this.drumBus);
+      osc.onended = () => { try { osc.disconnect(); g.disconnect(); } catch (_) {} };
       osc.start(t);
       osc.stop(t + 0.24);
       return;
@@ -1125,11 +1188,13 @@ class DoomMusicSequencer {
     filt.frequency.setValueAtTime(freq, t);
     filt.Q.value = q;
     const g = this.ctx.createGain();
-    g.gain.setValueAtTime(Math.max(0.0001, gainPeak), t);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(Math.max(0.0002, gainPeak), t + 0.0015);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
     src.connect(filt);
     filt.connect(g);
     g.connect(this.drumBus);
+    src.onended = () => { try { src.disconnect(); filt.disconnect(); g.disconnect(); } catch (_) {} };
     src.start(t);
     src.stop(t + dur + 0.02);
   }
@@ -1214,7 +1279,13 @@ export class DoomAudio {
     if (!this.ctx) {
       const AC = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext);
       if (!AC) return false;
-      this.ctx = new AC();
+      try {
+        // 'playback' gives CoreAudio/OS mixer a deeper glitch-free buffer (~10-20ms)
+        // preventing underrun crackles under light/moderate load
+        this.ctx = new AC({ latencyHint: 'playback' });
+      } catch (_) {
+        this.ctx = new AC();
+      }
 
       const comp = this.ctx.createDynamicsCompressor();
       comp.threshold.value = -12;
@@ -1383,6 +1454,12 @@ export class DoomAudio {
     return buf;
   }
 
+  pump(nowMs) {
+    if (this.sequencer && this.unlocked && !this.musicMuted) {
+      this.sequencer.pump(nowMs);
+    }
+  }
+
   _playWadSfx(candidates, volume = 0.85) {
     const available = candidates.filter((name) => this.sfxRawLumps.has(name));
     if (available.length === 0) return false;
@@ -1398,6 +1475,7 @@ export class DoomAudio {
     g.gain.value = volume;
     src.connect(g);
     g.connect(this.sfxGain);
+    src.onended = () => { try { src.disconnect(); g.disconnect(); } catch (_) {} };
     src.start(this.ctx.currentTime);
     return true;
   }
@@ -1416,6 +1494,7 @@ export class DoomAudio {
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
     osc.connect(g);
     g.connect(this.sfxGain);
+    osc.onended = () => { try { osc.disconnect(); g.disconnect(); } catch (_) {} };
     osc.start(t);
     osc.stop(t + dur + 0.02);
   }
@@ -1437,6 +1516,7 @@ export class DoomAudio {
     src.connect(filt);
     filt.connect(g);
     g.connect(this.sfxGain);
+    src.onended = () => { try { src.disconnect(); filt.disconnect(); g.disconnect(); } catch (_) {} };
     src.start(t);
     src.stop(t + dur + 0.02);
   }

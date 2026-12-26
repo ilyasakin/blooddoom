@@ -871,6 +871,9 @@
         }
       }
 
+      // Keep the WebAudio lookahead scheduler fed even under Uncapped MessageChannel or timer jitter
+      audio.pump(now);
+
       // Throttle Perf HUD DOM write to 4 Hz
       if (now - lastPerfHudTs >= 250) {
         lastPerfHudTs = now;
