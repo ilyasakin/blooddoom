@@ -29,6 +29,115 @@ priv fn clamp_term_dim(v: u64, lo: u64, hi: u64) -> u64 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }
 
+@derive(Copy)
+priv struct PlayInputState {
+    hold_fwd: u32
+    hold_back: u32
+    hold_left: u32
+    hold_right: u32
+    hold_sleft: u32
+    hold_sright: u32
+    hold_run: u32
+    tap_mask: u32
+    quit: bool
+}
+
+priv fn apply_arrow_code(mut st: PlayInputState, code: u8, shifted: bool) -> () {
+    if code == 'A' {
+        st.hold_fwd = 4
+        if shifted { st.hold_run = 4 }
+    } else if code == 'B' {
+        st.hold_back = 4
+        if shifted { st.hold_run = 4 }
+    } else if code == 'C' {
+        st.hold_right = 3
+        if shifted { st.hold_run = 3 }
+    } else if code == 'D' {
+        st.hold_left = 3
+        if shifted { st.hold_run = 3 }
+    }
+}
+
+/// Parses raw terminal bytes including CSI (`\x1b[...<final>`) and SS3 (`\x1bO<final>`)
+/// multi-byte escape sequences without leaking parameter digits or mistaking arrow keys
+/// for bare Escape.
+priv fn parse_terminal_bytes(bytes: [u8], mut st: PlayInputState) -> () {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 3 || b == 'q' || b == 'Q' {
+            st.quit = true
+            break
+        } else if b == 27 {
+            if i + 1 >= bytes.len() {
+                // Lone Escape byte -> quit
+                st.quit = true
+                break
+            }
+            let next = bytes[i + 1]
+            if next == '[' {
+                // CSI sequence: ESC [ <param 0x30..0x3F>* <interm 0x20..0x2F>* <final 0x40..0x7E>
+                let j = i + 2
+                let shifted = false
+                while j < bytes.len() && bytes[j] >= 0x20 && bytes[j] <= 0x3F {
+                    if bytes[j] == ';' && j + 1 < bytes.len() && bytes[j + 1] == '2' {
+                        shifted = true
+                    }
+                    j += 1
+                }
+                if j < bytes.len() && bytes[j] >= 0x40 && bytes[j] <= 0x7E {
+                    apply_arrow_code(mut st, bytes[j], shifted)
+                    i = j + 1
+                } else {
+                    // Truncated CSI sequence: consume remainder safely without leaking bytes
+                    i = bytes.len()
+                }
+                continue
+            } else if next == 'O' {
+                // SS3 sequence (Application Cursor Mode arrows & F1-F4): ESC O <final>
+                if i + 2 < bytes.len() {
+                    apply_arrow_code(mut st, bytes[i + 2], false)
+                    i += 3
+                } else {
+                    i = bytes.len()
+                }
+                continue
+            } else if next == 27 {
+                // Double-Esc -> quit
+                st.quit = true
+                break
+            } else {
+                // Unknown Alt+key sequence: consume both bytes cleanly
+                i += 2
+                continue
+            }
+        } else if b == 'w' { st.hold_fwd = 4 }
+        else if b == 'W' { st.hold_fwd = 4; st.hold_run = 4 }
+        else if b == 's' { st.hold_back = 4 }
+        else if b == 'S' { st.hold_back = 4; st.hold_run = 4 }
+        else if b == 'a' { st.hold_sleft = 4 }
+        else if b == 'A' { st.hold_sleft = 4; st.hold_run = 4 }
+        else if b == 'd' { st.hold_sright = 4 }
+        else if b == 'D' { st.hold_sright = 4; st.hold_run = 4 }
+        else if b == 'j' || b == 'J' { st.hold_left = 3 }
+        else if b == 'l' || b == 'L' { st.hold_right = 3 }
+        else if b == 'e' || b == 'E' || b == ' ' { st.tap_mask = st.tap_mask | blooddoom.INPUT_USE }
+        else if b == 'f' || b == 'F' || b == '\r' || b == '\n' { st.tap_mask = st.tap_mask | blooddoom.INPUT_FIRE }
+        else if b == '1' { st.tap_mask = st.tap_mask | blooddoom.INPUT_WEAPON_1 }
+        else if b == '2' { st.tap_mask = st.tap_mask | blooddoom.INPUT_WEAPON_2 }
+        else if b == '3' { st.tap_mask = st.tap_mask | blooddoom.INPUT_WEAPON_3 }
+        else if b == '4' { st.tap_mask = st.tap_mask | blooddoom.INPUT_WEAPON_4 }
+        i += 1
+    }
+}
+
+priv fn push_truncated_ascii(mut out: std.bytes.Bytes, text: str, max_cols: u64) -> () {
+    let lim = if text.len() < max_cols { text.len() } else { max_cols }
+    for i in 0..lim {
+        out.push_byte(text.byte(i))
+    }
+}
+
 priv fn weapon_label(w: u8) -> str {
     if w == 1 { "FIST" }
     else if w == 2 { "PISTOL" }
@@ -74,22 +183,12 @@ priv fn run_play_mode(wad_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.S
         .None
     }
 
-    // Watch SIGINT/SIGTERM so terminal is ALWAYS restored cleanly on Ctrl-C
-    let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    let alt_screen_entered = false
 
-    // Enter alternate screen & hide cursor when attached to a TTY
-    if is_tty {
-        let _entered = try {
-            std.sys.Stdio.write_out("\x1b[?1049h\x1b[?25l\x1b[2J")?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
-    }
-
-    // Always restore terminal state on any exit path
+    // Register TTY restoration IMMEDIATELY after raw_mode so ANY early `?` error exit
+    // (including Signals.open or Poll.open failure) restores raw mode & alternate screen cleanly.
     defer {
-        if is_tty {
+        if alt_screen_entered {
             let _restored_scr = try {
                 std.sys.Stdio.write_out("\x1b[0m\x1b[?25h\x1b[?1049l")?
                 true
@@ -107,8 +206,23 @@ priv fn run_play_mode(wad_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.S
             }
             let _ = std.os.into_raw(move fd0)
         }
+    }
+
+    // Watch SIGINT/SIGTERM/SIGHUP so terminal is ALWAYS restored cleanly on Ctrl-C / kill / hangup
+    let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+    defer {
         let _closed_sig = try {
             std.sys.Signals.close(move sig_watcher)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    // Enter alternate screen & hide cursor when attached to a TTY
+    if is_tty {
+        alt_screen_entered = try {
+            std.sys.Stdio.write_out("\x1b[?1049h\x1b[?25l\x1b[2J")?
             true
         } catch {
             std.sys.IoError { .. } => false
@@ -134,16 +248,23 @@ priv fn run_play_mode(wad_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.S
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
     let inbuf = std.bytes.Bytes.with_capacity(128)
     let outbuf = std.bytes.Bytes.with_capacity(131072)
+    let status_buf = std.bytes.Bytes.with_capacity(160)
 
     // Short hold-decay counters (ticks) for smooth terminal movement without key-up events
-    let hold_fwd: u32 = 0
-    let hold_back: u32 = 0
-    let hold_left: u32 = 0
-    let hold_right: u32 = 0
-    let hold_sleft: u32 = 0
-    let hold_sright: u32 = 0
-    let hold_run: u32 = 0
+    let input = PlayInputState {
+        hold_fwd: 0
+        hold_back: 0
+        hold_left: 0
+        hold_right: 0
+        hold_sleft: 0
+        hold_sright: 0
+        hold_run: 0
+        tap_mask: 0
+        quit: false
+    }
 
+    let prev_draw_cols: u64 = 0
+    let prev_draw_rows: u64 = 0
     let running = true
     let frame_ns: u64 = 28571428 // ~35 Hz DOOM tic
 
@@ -157,34 +278,52 @@ priv fn run_play_mode(wad_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.S
             break
         }
 
-        // Draw frame to terminal
+        // Draw frame to terminal (never exceed actual terminal width/height; clear on resize)
         let tsize: (u64, u64) = if is_tty { query_term_size() } else { (80, 25) }
-        let (tcols, trows) = tsize
-        let draw_cols = clamp_term_dim(tcols, 20, 160)
-        let draw_rows = clamp_term_dim(if trows > 2 { trows - 1 } else { 10 }, 10, 60)
+        let (raw_cols, raw_rows) = tsize
+        let safe_cols = if raw_cols == 0 { 80 } else { raw_cols }
+        let safe_rows = if raw_rows == 0 { 25 } else { raw_rows }
+        let draw_cols = clamp_term_dim(safe_cols, 1, 160)
+        let avail_rows = if safe_rows > 1 { safe_rows - 1 } else { 1 }
+        let draw_rows = clamp_term_dim(avail_rows, 1, 60)
+        let resized = draw_cols != prev_draw_cols || draw_rows != prev_draw_rows
+        prev_draw_cols = draw_cols
+        prev_draw_rows = draw_rows
+
         let raw_ansi = eng.to_ansi_halfblock_sized(draw_cols, draw_rows)
         let ansi = if is_tty { raw_ansi.replace("\n", "\r\n") } else { raw_ansi }
         let st = eng.status()
         outbuf.clear()
         if is_tty {
-            outbuf.push_str("\x1b[H")
+            if resized {
+                outbuf.push_str("\x1b[2J\x1b[H")
+            } else {
+                outbuf.push_str("\x1b[H")
+            }
         }
         outbuf.push_str(ansi)
-        outbuf.push_str("\x1b[7m BLOODDOOM | ")
-        outbuf.push_str(st.map_name)
-        outbuf.push_str(" | HP:")
-        outbuf.push_i64(st.health.to_i64())
-        outbuf.push_str(" ARM:")
-        outbuf.push_i64(st.armor.to_i64())
-        outbuf.push_str(" AMMO:")
-        outbuf.push_i64(st.ammo.to_i64())
-        outbuf.push_str(" ")
-        outbuf.push_str(weapon_label(st.weapon))
-        outbuf.push_str(" | KILLS:")
-        outbuf.push_u64(st.kills.to_u64())
-        outbuf.push_byte('/')
-        outbuf.push_u64(st.total_monsters.to_u64())
-        outbuf.push_str(" | WASD/Arrows E/Space:Use F:Fire 1-4:Wpn Q/Esc:Quit \x1b[0m\x1b[K")
+
+        status_buf.clear()
+        status_buf.push_str(" BLOODDOOM | ")
+        status_buf.push_str(st.map_name)
+        status_buf.push_str(" | HP:")
+        status_buf.push_i64(st.health.to_i64())
+        status_buf.push_str(" ARM:")
+        status_buf.push_i64(st.armor.to_i64())
+        status_buf.push_str(" AMMO:")
+        status_buf.push_i64(st.ammo.to_i64())
+        status_buf.push_str(" ")
+        status_buf.push_str(weapon_label(st.weapon))
+        status_buf.push_str(" | K:")
+        status_buf.push_u64(st.kills.to_u64())
+        status_buf.push_byte('/')
+        status_buf.push_u64(st.total_monsters.to_u64())
+        status_buf.push_str(" | WASD/Arrows Space:Use F:Fire 1-4:Wpn Q/Esc:Quit ")
+        let status_line = status_buf.to_str() ?? ""
+        outbuf.push_str("\x1b[7m")
+        push_truncated_ascii(mut outbuf, status_line, safe_cols)
+        outbuf.push_str("\x1b[0m\x1b[K\x1b[J")
+
         let wrote_ok = std.sys.Stdio.write_out_or_broken_pipe(outbuf.view_of())?
         if !wrote_ok {
             running = false
@@ -192,7 +331,7 @@ priv fn run_play_mode(wad_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.S
         }
 
         // Non-blocking / frame-budget input polling
-        let tap_mask: u32 = 0
+        input.tap_mask = 0
         if poll_registered {
             let elapsed = std.sys.Clock.now() - tick_start
             let wait_ns = if elapsed < frame_ns { frame_ns - elapsed } else { 0 }
@@ -212,44 +351,27 @@ priv fn run_play_mode(wad_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.S
                     // EOF on stdin (e.g. piped input finished or /dev/null) -> clean exit
                     running = false
                 } else {
-                    let bytes = inbuf.view_of()
-                    let i: u64 = 0
-                    while i < bytes.len() {
-                        let b = bytes[i]
-                        if b == 3 || b == 'q' || b == 'Q' {
-                            running = false
-                            break
-                        } else if b == 27 {
-                            // Escape sequence or bare Esc
-                            if i + 2 < bytes.len() && bytes[i + 1] == '[' {
-                                let code = bytes[i + 2]
-                                if code == 'A' { hold_fwd = 4 }
-                                else if code == 'B' { hold_back = 4 }
-                                else if code == 'C' { hold_right = 3 }
-                                else if code == 'D' { hold_left = 3 }
-                                i += 3
-                                continue
-                            } else {
-                                running = false
-                                break
+                    // If read ended with a lone ESC byte, wait briefly (15ms) so split
+                    // multi-byte escape sequences (e.g. \x1b followed by [A over SSH/PTY)
+                    // are stitched cleanly before deciding whether bare Esc was pressed.
+                    let cur_len = inbuf.len()
+                    if cur_len > 0 && inbuf.view_of()[cur_len - 1] == 27 {
+                        let more = try {
+                            std.sys.Poll.wait(mut poller, mut events, .Some(15000000))?
+                        } catch {
+                            std.sys.IoError { .. } => 0
+                        }
+                        if more > 0 {
+                            let _ = try {
+                                std.sys.Stdio.read_in_max(mut inbuf, 32)?
+                            } catch {
+                                std.sys.IoError { .. } => 0
                             }
-                        } else if b == 'w' { hold_fwd = 4 }
-                        else if b == 'W' { hold_fwd = 4; hold_run = 4 }
-                        else if b == 's' { hold_back = 4 }
-                        else if b == 'S' { hold_back = 4; hold_run = 4 }
-                        else if b == 'a' { hold_sleft = 4 }
-                        else if b == 'A' { hold_sleft = 4; hold_run = 4 }
-                        else if b == 'd' { hold_sright = 4 }
-                        else if b == 'D' { hold_sright = 4; hold_run = 4 }
-                        else if b == 'j' || b == 'J' { hold_left = 3 }
-                        else if b == 'l' || b == 'L' { hold_right = 3 }
-                        else if b == 'e' || b == 'E' || b == ' ' { tap_mask = tap_mask | blooddoom.INPUT_USE }
-                        else if b == 'f' || b == 'F' || b == '\r' || b == '\n' { tap_mask = tap_mask | blooddoom.INPUT_FIRE }
-                        else if b == '1' { tap_mask = tap_mask | blooddoom.INPUT_WEAPON_1 }
-                        else if b == '2' { tap_mask = tap_mask | blooddoom.INPUT_WEAPON_2 }
-                        else if b == '3' { tap_mask = tap_mask | blooddoom.INPUT_WEAPON_3 }
-                        else if b == '4' { tap_mask = tap_mask | blooddoom.INPUT_WEAPON_4 }
-                        i += 1
+                        }
+                    }
+                    parse_terminal_bytes(inbuf.view_of(), mut input)
+                    if input.quit {
+                        running = false
                     }
                 }
             }
@@ -264,12 +386,9 @@ priv fn run_play_mode(wad_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.S
             if nread == 0 {
                 running = false
             } else {
-                let bytes = inbuf.view_of()
-                for idx in 0..bytes.len() {
-                    let b = bytes[idx]
-                    if b == 3 || b == 27 || b == 'q' || b == 'Q' {
-                        running = false
-                    }
+                parse_terminal_bytes(inbuf.view_of(), mut input)
+                if input.quit {
+                    running = false
                 }
             }
         }
@@ -278,14 +397,14 @@ priv fn run_play_mode(wad_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.S
             break
         }
 
-        let mask: u32 = tap_mask
-        if hold_fwd > 0 { mask = mask | blooddoom.INPUT_FORWARD; hold_fwd -= 1 }
-        if hold_back > 0 { mask = mask | blooddoom.INPUT_BACK; hold_back -= 1 }
-        if hold_left > 0 { mask = mask | blooddoom.INPUT_TURN_LEFT; hold_left -= 1 }
-        if hold_right > 0 { mask = mask | blooddoom.INPUT_TURN_RIGHT; hold_right -= 1 }
-        if hold_sleft > 0 { mask = mask | blooddoom.INPUT_STRAFE_LEFT; hold_sleft -= 1 }
-        if hold_sright > 0 { mask = mask | blooddoom.INPUT_STRAFE_RIGHT; hold_sright -= 1 }
-        if hold_run > 0 { mask = mask | blooddoom.INPUT_RUN; hold_run -= 1 }
+        let mask: u32 = input.tap_mask
+        if input.hold_fwd > 0 { mask = mask | blooddoom.INPUT_FORWARD; input.hold_fwd -= 1 }
+        if input.hold_back > 0 { mask = mask | blooddoom.INPUT_BACK; input.hold_back -= 1 }
+        if input.hold_left > 0 { mask = mask | blooddoom.INPUT_TURN_LEFT; input.hold_left -= 1 }
+        if input.hold_right > 0 { mask = mask | blooddoom.INPUT_TURN_RIGHT; input.hold_right -= 1 }
+        if input.hold_sleft > 0 { mask = mask | blooddoom.INPUT_STRAFE_LEFT; input.hold_sleft -= 1 }
+        if input.hold_sright > 0 { mask = mask | blooddoom.INPUT_STRAFE_RIGHT; input.hold_sright -= 1 }
+        if input.hold_run > 0 { mask = mask | blooddoom.INPUT_RUN; input.hold_run -= 1 }
 
         eng.step(mask)
 

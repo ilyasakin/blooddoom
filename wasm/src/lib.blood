@@ -121,7 +121,16 @@ pub fn blooddoom_render_interp(
     let .Some(eng) = std.hot.try_box_take<blooddoom.Engine>(handle) else {
         return -2
     }
-    eng.render_interp(alpha, extra_yaw_mrad)
+    let safe_alpha = if alpha >= 0.0 && alpha <= 1.0 {
+        alpha
+    } else if alpha < 0.0 {
+        0.0
+    } else if alpha > 1.0 {
+        1.0
+    } else {
+        1.0
+    }
+    eng.render_interp(safe_alpha, extra_yaw_mrad)
     let n = if out_status.len() == 0 {
         if out_rgba.len() >= blooddoom.FB_BYTES {
             let _ = std.slice.copy_bytes(mut out_rgba, eng.fb.rgba.view_of())
