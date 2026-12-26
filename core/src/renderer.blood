@@ -5,6 +5,15 @@ pub const SCREEN_H: u64 = 200
 pub const VIEW_H: u64 = 168
 pub const FB_BYTES: u64 = 256000 // 320 * 200 * 4 RGBA
 
+priv const HALF_W: f64 = 160.0
+priv const HORIZON: f64 = 84.0
+priv const PROJ_X: f64 = 160.0
+priv const PROJ_Y: f64 = 160.0
+priv const NEAR_Z: f64 = 1.0
+priv const ML_DONTPEGTOP: u16 = 8
+priv const ML_DONTPEGBOTTOM: u16 = 16
+priv const FLAT_BIAS: f64 = 16777216.0
+
 pub struct Framebuffer {
     rgba: Vec<u8>
 }
@@ -32,139 +41,1915 @@ pub fn Framebuffer.hash_fnv1a(fb: Framebuffer) -> u64 {
     h
 }
 
-pub fn render_frame(map: MapData, px: f64, py: f64, pz: f64, angle: f64, mut fb: Framebuffer) -> () {
-    let fov = 1.0471975511965976 // 60 deg
-    let half_fov = fov * 0.5
-    let proj_scale = (SCREEN_W.to_f64() * 0.5) / (det_sin(half_fov) / det_cos(half_fov))
-    let horizon = VIEW_H.to_f64() * 0.5
+/// Dynamic floor and ceiling heights per sector (driven by doors, lifts, floors).
+pub struct SectorHeights {
+    floors: Vec<f64>
+    ceils: Vec<f64>
+}
 
-    // Render each vertical column against DOOM map linedefs
+pub fn SectorHeights.from_map(map: MapData) -> SectorHeights {
+    let n = map.sectors.len()
+    let floors: Vec<f64> = Vec.with_capacity<f64>(n)
+    let ceils: Vec<f64> = Vec.with_capacity<f64>(n)
+    for sec in map.sectors {
+        floors.push(sec.floor_height.to_f64())
+        ceils.push(sec.ceiling_height.to_f64())
+    }
+    SectorHeights { floors, ceils }
+}
+
+/// A world-space sprite (monster, pickup, decoration, projectile) to render.
+pub struct RenderSprite {
+    x: f64
+    y: f64
+    z: f64
+    sprite_name: str
+    flip: bool
+    light_override: i16
+}
+
+/// First-person weapon overlay state.
+pub struct RenderWeapon {
+    sprite_name: str
+    bob_x: f64
+    bob_y: f64
+    flash_sprite: str
+}
+
+/// Status bar and screen flash HUD state.
+pub struct RenderHud {
+    health: i32
+    armor: i32
+    ammo: i32
+    weapon: u8
+    keys_mask: u32
+    pain_timer: u8
+    pickup_timer: u8
+    kills: u32
+    total_monsters: u32
+    level_name: str
+}
+
+priv struct DrawSeg {
+    x1: u64
+    x2: u64
+    inv_z1: f64
+    inv_z2: f64
+    u_over_z1: f64
+    u_over_z2: f64
+    clip_offset: u64
+    mid_tex_id: i32
+    mid_v_anchor: f64
+    x_offset_total: f64
+    y_offset: f64
+    light_level: i64
+    mid_depth: f64
+}
+
+@derive(Copy)
+priv struct VisSprite {
+    sprite_idx: u64
+    cam_x: f64
+    cam_z: f64
+    world_z: f64
+    flip: bool
+    light_level: i64
+}
+
+priv struct ViewCtx {
+    px: f64
+    py: f64
+    eye_z: f64
+    angle: f64
+    fwd_x: f64
+    fwd_y: f64
+    right_x: f64
+    right_y: f64
+    has_textures: bool
+    has_flats: bool
+    has_colormap: bool
+    sky_tex_id: i32
+}
+
+/// Reusable pre-allocated renderer scratch state (zero per-frame heap allocations).
+pub struct RenderScratch {
+    top_clip: Vec<i64>
+    bot_clip: Vec<i64>
+    solid_col: Vec<u8>
+    zbuf: Vec<f64>
+    col_ray_k: Vec<f64>
+    col_angle_delta: Vec<f64>
+    row_scale: Vec<f64>
+    col_ray_wx: Vec<f64>
+    col_ray_wy: Vec<f64>
+    bsp_stack: Vec<u16>
+    drawsegs: Vec<DrawSeg>
+    clip_pool_top: Vec<i64>
+    clip_pool_bot: Vec<i64>
+    vis_sprites: Vec<VisSprite>
+    active_pal: Vec<Rgb>
+    hud_pal: Vec<Rgb>
+    has_map_assets: bool
+    cached_map_name: str
+    cached_sidedefs: u64
+    cached_sectors: u64
+    cached_textures: u64
+    cached_flats: u64
+    map_assets: MapAssets
+}
+
+pub fn RenderScratch.new() -> RenderScratch {
+    let col_ray_k: Vec<f64> = Vec.with_capacity<f64>(SCREEN_W)
+    let col_angle_delta: Vec<f64> = Vec.with_capacity<f64>(SCREEN_W)
     for col in 0..SCREEN_W {
-        let cam_x = ((col.to_f64() + 0.5) / SCREEN_W.to_f64()) * 2.0 - 1.0
-        let ray_offset = cam_x * half_fov
-        let ray_angle = angle + ray_offset
-        let rdx = det_cos(ray_angle)
-        let rdy = det_sin(ray_angle)
-        let cos_corr = det_cos(ray_offset)
+        let k = (col.to_f64() + 0.5 - HALF_W) / PROJ_X
+        col_ray_k.push(k)
+        col_angle_delta.push(-det_atan(k))
+    }
 
-        // Clear column: sky/ceiling gradient above horizon, floor gradient below
-        for y in 0..VIEW_H {
-            if y < VIEW_H / 2 {
-                let t = y.to_f64() / horizon
-                let c = clamp_u8_i64((28.0 + t * 22.0).to_i64())
-                fb.set_pixel(col, y, c, (c / 2) + 8, c + 14)
-            } else {
-                let t = (y.to_f64() - horizon) / horizon
-                let c = clamp_u8_i64((24.0 + t * 56.0).to_i64())
-                fb.set_pixel(col, y, c + 8, c, c)
+    let row_scale: Vec<f64> = Vec.with_capacity<f64>(VIEW_H)
+    for y in 0..VIEW_H {
+        let dy = abs_f64(HORIZON - (y.to_f64() + 0.5))
+        let safe_dy = if dy < 0.25 { 0.25 } else { dy }
+        row_scale.push(PROJ_Y / safe_dy)
+    }
+
+    let zero_rgb = Rgb { r: 0, g: 0, b: 0 }
+    RenderScratch {
+        top_clip: Vec.filled<i64>(SCREEN_W, 0)
+        bot_clip: Vec.filled<i64>(SCREEN_W, VIEW_H.to_i64())
+        solid_col: Vec.filled<u8>(SCREEN_W, 0)
+        zbuf: Vec.filled<f64>(SCREEN_W, 1000000.0)
+        col_ray_k
+        col_angle_delta
+        row_scale
+        col_ray_wx: Vec.filled<f64>(SCREEN_W, 0.0)
+        col_ray_wy: Vec.filled<f64>(SCREEN_W, 0.0)
+        bsp_stack: Vec.with_capacity<u16>(256)
+        drawsegs: Vec.with_capacity<DrawSeg>(256)
+        clip_pool_top: Vec.with_capacity<i64>(8192)
+        clip_pool_bot: Vec.with_capacity<i64>(8192)
+        vis_sprites: Vec.with_capacity<VisSprite>(128)
+        active_pal: Vec.filled<Rgb>(256, zero_rgb)
+        hud_pal: Vec.filled<Rgb>(256, zero_rgb)
+        has_map_assets: false
+        cached_map_name: ""
+        cached_sidedefs: 0
+        cached_sectors: 0
+        cached_textures: 0
+        cached_flats: 0
+        map_assets: MapAssets { sidedef_tex: [], sector_flats: [], sky_tex: -1 }
+    }
+}
+
+/// Legacy single-call renderer entry point (delegates to true BSP `render_frame_full`).
+pub fn render_frame(map: MapData, px: f64, py: f64, pz: f64, angle: f64, mut fb: Framebuffer) -> () {
+    let assets = AssetStore.empty()
+    let heights = SectorHeights.from_map(map)
+    let sprites: Vec<RenderSprite> = []
+    let weapon = RenderWeapon { sprite_name: "", bob_x: 0.0, bob_y: 0.0, flash_sprite: "" }
+    let hud = RenderHud {
+        health: 100
+        armor: 0
+        ammo: 50
+        weapon: 2
+        keys_mask: 0
+        pain_timer: 0
+        pickup_timer: 0
+        kills: 0
+        total_monsters: 0
+        level_name: map.name.clone()
+    }
+    let scratch = RenderScratch.new()
+    render_frame_full(map, assets, px, py, pz + 41.0, angle, heights, sprites, weapon, hud, mut scratch, mut fb)
+}
+
+/// Full textured 320x200 DOOM BSP software renderer.
+pub fn render_frame_full(
+    map: MapData,
+    assets: AssetStore,
+    px: f64,
+    py: f64,
+    eye_z: f64,
+    angle: f64,
+    heights: SectorHeights,
+    sprites: Vec<RenderSprite>,
+    weapon: RenderWeapon,
+    hud: RenderHud,
+    mut scratch: RenderScratch,
+    mut fb: Framebuffer
+) -> () {
+    // 1. Refresh cached per-map texture/flat IDs only when map or AssetStore changes
+    if !scratch.has_map_assets
+        || scratch.cached_map_name != map.name
+        || scratch.cached_sidedefs != map.sidedefs.len()
+        || scratch.cached_sectors != map.sectors.len()
+        || scratch.cached_textures != assets.textures.len()
+        || scratch.cached_flats != assets.flats.len()
+    {
+        scratch.map_assets = assets.resolve_map(map)
+        scratch.has_map_assets = true
+        scratch.cached_map_name = map.name.clone()
+        scratch.cached_sidedefs = map.sidedefs.len()
+        scratch.cached_sectors = map.sectors.len()
+        scratch.cached_textures = assets.textures.len()
+        scratch.cached_flats = assets.flats.len()
+    }
+
+    // 2. Prepare active PLAYPAL (with authentic DOOM pain/pickup palette flash if available)
+    let pal_idx: u64 = if hud.pain_timer > 0 {
+        clamp_i64(1 + (hud.pain_timer.to_i64() + 1) / 3, 1, 8).to_u64()
+    } else if hud.pickup_timer > 0 {
+        clamp_i64(9 + (hud.pickup_timer.to_i64() + 1) / 3, 9, 12).to_u64()
+    } else {
+        0
+    }
+    let used_pal_flash = fill_palettes(map, assets, pal_idx, mut scratch)
+
+    // 3. Reset per-column clip buffers & precompute per-column world ray vectors
+    let fwd_x = det_cos(angle)
+    let fwd_y = det_sin(angle)
+    let right_x = fwd_y
+    let right_y = -fwd_x
+
+    for col in 0..SCREEN_W {
+        scratch.top_clip[col] = 0
+        scratch.bot_clip[col] = VIEW_H.to_i64()
+        scratch.solid_col[col] = 0
+        scratch.zbuf[col] = 1000000.0
+        let k = scratch.col_ray_k[col]
+        scratch.col_ray_wx[col] = fwd_x + right_x * k
+        scratch.col_ray_wy[col] = fwd_y + right_y * k
+    }
+    scratch.bsp_stack.clear()
+    scratch.drawsegs.clear()
+    scratch.clip_pool_top.clear()
+    scratch.clip_pool_bot.clear()
+    scratch.vis_sprites.clear()
+
+    // Clear 3D viewport to dark fallback so unclosed map gaps never show stale pixels
+    clear_viewport(mut fb)
+
+    let ctx = ViewCtx {
+        px
+        py
+        eye_z
+        angle
+        fwd_x
+        fwd_y
+        right_x
+        right_y
+        has_textures: !assets.textures.is_empty()
+        has_flats: !assets.flats.is_empty()
+        has_colormap: assets.has_colormap && assets.colormaps.len() >= 8192
+        sky_tex_id: scratch.map_assets.sky_tex
+    }
+
+    // 4. Front-to-back DOOM BSP traversal (with frustum + solid_col occlusion + open_cols early-out)
+    let open_cols: u64 = SCREEN_W
+    if !map.segs.is_empty() && !map.ssectors.is_empty() {
+        if !map.nodes.is_empty() {
+            scratch.bsp_stack.push((map.nodes.len() - 1).to_u16())
+            while !scratch.bsp_stack.is_empty() && open_cols > 0 {
+                let node_id = scratch.bsp_stack.pop() catch { NotFound { .. } => break }
+                if (node_id & NF_SUBSECTOR) != 0 {
+                    let ss_idx = (node_id & NF_SUBSECTOR_MASK).to_u64()
+                    open_cols = render_subsector(map, assets, heights, ctx, ss_idx, open_cols, mut scratch, mut fb)
+                    continue
+                }
+                let n_idx = node_id.to_u64()
+                if n_idx >= map.nodes.len() {
+                    continue
+                }
+                let node = map.nodes[n_idx]
+                let side = point_on_node_side(node, px, py)
+                if side == 0 {
+                    // Near = right, Far = left; push far first so near pops first
+                    if bsp_bbox_potentially_visible(
+                        node.l_top, node.l_bot, node.l_left, node.l_right,
+                        px, py, fwd_x, fwd_y, right_x, right_y, scratch.solid_col
+                    ) {
+                        scratch.bsp_stack.push(node.left_child)
+                    }
+                    scratch.bsp_stack.push(node.right_child)
+                } else {
+                    // Near = left, Far = right
+                    if bsp_bbox_potentially_visible(
+                        node.r_top, node.r_bot, node.r_left, node.r_right,
+                        px, py, fwd_x, fwd_y, right_x, right_y, scratch.solid_col
+                    ) {
+                        scratch.bsp_stack.push(node.right_child)
+                    }
+                    scratch.bsp_stack.push(node.left_child)
+                }
+            }
+        } else {
+            for ss_idx in 0..map.ssectors.len() {
+                if open_cols == 0 {
+                    break
+                }
+                open_cols = render_subsector(map, assets, heights, ctx, ss_idx, open_cols, mut scratch, mut fb)
             }
         }
+    } else {
+        // Fallback for minimal maps without SEGS/NODES: render linedefs sorted front-to-back
+        render_linedefs_fallback(map, assets, heights, ctx, mut scratch, mut fb)
+    }
 
-        // Find nearest solid wall hit (and nearest 2-sided step portal in front of it)
-        let best_dist: f64 = 1000000.0
-        let hit_tex_hash: u64 = 0
-        let hit_light: f64 = 180.0
-        let hit_floor: f64 = 0.0
-        let hit_ceil: f64 = 128.0
-        let hit_u: f64 = 0.0
-        let found = false
+    // 5. Render depth-sorted sprites & masked middle textures back-to-front
+    render_sprites_and_masked(map, assets, ctx, sprites, mut scratch, mut fb)
 
-        for ld in map.linedefs {
-            let v1_idx = ld.v1.to_u64()
-            let v2_idx = ld.v2.to_u64()
-            if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
-                continue
-            }
-            let x1 = map.vertices[v1_idx].x.to_f64()
-            let y1 = map.vertices[v1_idx].y.to_f64()
-            let x2 = map.vertices[v2_idx].x.to_f64()
-            let y2 = map.vertices[v2_idx].y.to_f64()
+    // 6. First-person weapon overlay (clipped strictly above STBAR)
+    let player_light = match sector_at(map, px, py) {
+        .Some(sec) => if sec < map.sectors.len() { map.sectors[sec].light_level.to_i64() } else { 192 }
+        .None => 192
+    }
+    draw_weapon_overlay(assets, weapon, player_light, ctx.has_colormap, scratch.active_pal, mut fb)
 
-            let sx = x2 - x1
-            let sy = y2 - y1
-            let denom = rdx * sy - rdy * sx
-            if abs_f64(denom) < 0.000001 {
-                continue
+    // 7. Subtle center crosshair
+    draw_crosshair(mut fb)
+
+    // 8. Fallback RGB pain/pickup tint if PLAYPAL lacked multi-palette tables (e.g. demo WAD)
+    if !used_pal_flash && (hud.pain_timer > 0 || hud.pickup_timer > 0) {
+        apply_rgb_flash_tint(hud.pain_timer, hud.pickup_timer, mut fb)
+    }
+
+    // 9. DOOM Status Bar (y = 168..200)
+    draw_status_bar(assets, hud, scratch.hud_pal, mut fb)
+}
+
+priv fn fill_palettes(map: MapData, assets: AssetStore, pal_idx: u64, mut scratch: RenderScratch) -> bool {
+    let used_flash = false
+    if pal_idx > 0 && pal_idx < assets.palettes.len() && assets.palettes[pal_idx].len() >= 256 {
+        used_flash = true
+        for i in 0..256 {
+            scratch.active_pal[i] = assets.palettes[pal_idx][i]
+        }
+    } else if assets.palette.len() >= 256 {
+        for i in 0..256 {
+            scratch.active_pal[i] = assets.palette[i]
+        }
+    } else if map.palette.len() >= 256 {
+        for i in 0..256 {
+            scratch.active_pal[i] = map.palette[i]
+        }
+    } else {
+        for i in 0..256 {
+            let v = i.to_u8()
+            scratch.active_pal[i] = Rgb { r: v, g: v, b: v }
+        }
+    }
+
+    if assets.palette.len() >= 256 {
+        for i in 0..256 {
+            scratch.hud_pal[i] = assets.palette[i]
+        }
+    } else {
+        for i in 0..256 {
+            scratch.hud_pal[i] = scratch.active_pal[i]
+        }
+    }
+    used_flash
+}
+
+priv fn clear_viewport(mut fb: Framebuffer) -> () {
+    let total = SCREEN_W * VIEW_H
+    for i in 0..total {
+        let p = i * 4
+        fb.rgba[p] = 14
+        fb.rgba[p + 1] = 14
+        fb.rgba[p + 2] = 18
+        fb.rgba[p + 3] = 255
+    }
+}
+
+priv fn render_subsector(
+    map: MapData,
+    assets: AssetStore,
+    heights: SectorHeights,
+    ctx: ViewCtx,
+    ss_idx: u64,
+    open_cols_in: u64,
+    mut scratch: RenderScratch,
+    mut fb: Framebuffer
+) -> u64 {
+    if ss_idx >= map.ssectors.len() {
+        return open_cols_in
+    }
+    let ss = map.ssectors[ss_idx]
+    let first = ss.first_seg.to_u64()
+    let count = ss.seg_count.to_u64()
+    let open_cols = open_cols_in
+    for k in 0..count {
+        if open_cols == 0 {
+            break
+        }
+        let seg_idx = first + k
+        if seg_idx >= map.segs.len() {
+            break
+        }
+        open_cols = render_seg(map, assets, heights, ctx, map.segs[seg_idx], open_cols, mut scratch, mut fb)
+    }
+    open_cols
+}
+
+priv fn render_seg(
+    map: MapData,
+    assets: AssetStore,
+    heights: SectorHeights,
+    ctx: ViewCtx,
+    seg: Seg,
+    open_cols_in: u64,
+    mut scratch: RenderScratch,
+    mut fb: Framebuffer
+) -> u64 {
+    let v1_idx = seg.v1.to_u64()
+    let v2_idx = seg.v2.to_u64()
+    let ld_idx = seg.linedef.to_u64()
+    if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() || ld_idx >= map.linedefs.len() {
+        return open_cols_in
+    }
+    let vx1 = map.vertices[v1_idx].x.to_f64()
+    let vy1 = map.vertices[v1_idx].y.to_f64()
+    let vx2 = map.vertices[v2_idx].x.to_f64()
+    let vy2 = map.vertices[v2_idx].y.to_f64()
+    let ld = map.linedefs[ld_idx]
+
+    let front_sd_u16 = if seg.direction == 0 { ld.right_sidedef } else { ld.left_sidedef }
+    let back_sd_u16 = if seg.direction == 0 { ld.left_sidedef } else { ld.right_sidedef }
+    if front_sd_u16 == 65535 || front_sd_u16.to_u64() >= map.sidedefs.len() {
+        return open_cols_in
+    }
+    let front_sd_idx = front_sd_u16.to_u64()
+    let has_back = back_sd_u16 != 65535 && back_sd_u16.to_u64() < map.sidedefs.len()
+    let back_sd_idx = if has_back { back_sd_u16.to_u64() } else { 0 }
+
+    render_wall_segment(
+        map, assets, heights, ctx,
+        vx1, vy1, vx2, vy2,
+        ld.flags, front_sd_idx, has_back, back_sd_idx,
+        seg.offset.to_f64(),
+        open_cols_in, mut scratch, mut fb
+    )
+}
+
+priv fn render_wall_segment(
+    map: MapData,
+    assets: AssetStore,
+    heights: SectorHeights,
+    ctx: ViewCtx,
+    vx1: f64,
+    vy1: f64,
+    vx2: f64,
+    vy2: f64,
+    ld_flags: u16,
+    front_sd_idx: u64,
+    has_back: bool,
+    back_sd_idx: u64,
+    seg_offset: f64,
+    open_cols_in: u64,
+    mut scratch: RenderScratch,
+    mut fb: Framebuffer
+) -> u64 {
+    // Transform endpoints into camera space (x = right, z = forward)
+    let dx1 = vx1 - ctx.px
+    let dy1 = vy1 - ctx.py
+    let z1 = dx1 * ctx.fwd_x + dy1 * ctx.fwd_y
+    let x1 = dx1 * ctx.right_x + dy1 * ctx.right_y
+
+    let dx2 = vx2 - ctx.px
+    let dy2 = vy2 - ctx.py
+    let z2 = dx2 * ctx.fwd_x + dy2 * ctx.fwd_y
+    let x2 = dx2 * ctx.right_x + dy2 * ctx.right_y
+
+    // Behind near plane
+    if z1 < NEAR_Z && z2 < NEAR_Z {
+        return open_cols_in
+    }
+    // Backface cull: valid front-facing seg has v1 left of v2 (x1*z2 - z1*x2 < 0)
+    let cross = x1 * z2 - z1 * x2
+    if cross >= -0.0001 {
+        return open_cols_in
+    }
+
+    let seg_len = det_sqrt((vx2 - vx1) * (vx2 - vx1) + (vy2 - vy1) * (vy2 - vy1))
+    let u1: f64 = 0.0
+    let u2: f64 = seg_len
+
+    // Clip to near plane (z >= NEAR_Z)
+    if z1 < NEAR_Z {
+        let t = (NEAR_Z - z1) / (z2 - z1)
+        x1 = x1 + t * (x2 - x1)
+        z1 = NEAR_Z
+        u1 = u1 + t * (u2 - u1)
+    } else if z2 < NEAR_Z {
+        let t = (NEAR_Z - z2) / (z1 - z2)
+        x2 = x2 + t * (x1 - x2)
+        z2 = NEAR_Z
+        u2 = u2 + t * (u1 - u2)
+    }
+
+    // Clip to left frustum plane (x + z >= 0)
+    let l1 = x1 + z1
+    let l2 = x2 + z2
+    if l1 < 0.0 && l2 < 0.0 {
+        return open_cols_in
+    }
+    if l1 < 0.0 {
+        let t = l1 / (l1 - l2)
+        x1 = x1 + t * (x2 - x1)
+        z1 = z1 + t * (z2 - z1)
+        u1 = u1 + t * (u2 - u1)
+    } else if l2 < 0.0 {
+        let t = l2 / (l2 - l1)
+        x2 = x2 + t * (x1 - x2)
+        z2 = z2 + t * (z1 - z2)
+        u2 = u2 + t * (u1 - u2)
+    }
+
+    // Clip to right frustum plane (z - x >= 0)
+    let r1 = z1 - x1
+    let r2 = z2 - x2
+    if r1 < 0.0 && r2 < 0.0 {
+        return open_cols_in
+    }
+    if r1 < 0.0 {
+        let t = r1 / (r1 - r2)
+        x1 = x1 + t * (x2 - x1)
+        z1 = z1 + t * (z2 - z1)
+        u1 = u1 + t * (u2 - u1)
+    } else if r2 < 0.0 {
+        let t = r2 / (r2 - r1)
+        x2 = x2 + t * (x1 - x2)
+        z2 = z2 + t * (z1 - z2)
+        u2 = u2 + t * (u1 - u2)
+    }
+
+    if z1 < 0.5 || z2 < 0.5 {
+        return open_cols_in
+    }
+
+    let sx1 = HALF_W + (x1 * PROJ_X) / z1
+    let sx2 = HALF_W + (x2 * PROJ_X) / z2
+    if sx2 <= sx1 || sx2 <= 0.0 || sx1 >= SCREEN_W.to_f64() {
+        return open_cols_in
+    }
+
+    let c0 = clamp_i64(ceil_i64(sx1 - 0.5), 0, SCREEN_W.to_i64()).to_u64()
+    let c1 = clamp_i64(ceil_i64(sx2 - 0.5), 0, SCREEN_W.to_i64()).to_u64()
+    if c0 >= c1 {
+        return open_cols_in
+    }
+
+    // Quick occlusion check: skip seg if all covered columns are already solid
+    let any_open = for col in c0..c1 {
+        if scratch.solid_col[col] == 0 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_open {
+        return open_cols_in
+    }
+
+    let front_sd = map.sidedefs[front_sd_idx]
+    let f_sec_idx = front_sd.sector.to_u64()
+    if f_sec_idx >= map.sectors.len() {
+        return open_cols_in
+    }
+    let f_floor = get_sec_floor(map, heights, f_sec_idx)
+    let f_ceil = get_sec_ceil(map, heights, f_sec_idx)
+    let f_light = map.sectors[f_sec_idx].light_level.to_i64()
+
+    let b_floor = f_floor
+    let b_ceil = f_ceil
+    let b_sec_idx: u64 = 0
+    let b_is_sky_ceil = false
+    if has_back {
+        b_sec_idx = map.sidedefs[back_sd_idx].sector.to_u64()
+        if b_sec_idx < map.sectors.len() {
+            b_floor = get_sec_floor(map, heights, b_sec_idx)
+            b_ceil = get_sec_ceil(map, heights, b_sec_idx)
+            if b_sec_idx < scratch.map_assets.sector_flats.len() {
+                b_is_sky_ceil = scratch.map_assets.sector_flats[b_sec_idx].is_sky_ceil
             }
-            let qpx = x1 - px
-            let qpy = y1 - py
-            let t = (qpx * sy - qpy * sx) / denom
-            let u = (qpx * rdy - qpy * rdx) / denom
-            if t <= 1.0 || u < 0.0 || u > 1.0 {
-                continue
-            }
-            let perp = t * cos_corr
-            if perp <= 1.0 {
-                continue
+        }
+    }
+
+    // Pre-resolved texture & flat IDs from cached MapAssets (O(1), zero string hashes)
+    let tex_ids = if front_sd_idx < scratch.map_assets.sidedef_tex.len() {
+        scratch.map_assets.sidedef_tex[front_sd_idx]
+    } else {
+        SidedefTexIds { upper: -1, lower: -1, middle: -1 }
+    }
+    let flat_ids = if f_sec_idx < scratch.map_assets.sector_flats.len() {
+        scratch.map_assets.sector_flats[f_sec_idx]
+    } else {
+        SectorFlatIds { floor_flat: -1, ceiling_flat: -1, is_sky_ceil: false, is_sky_floor: false }
+    }
+
+    let x_off_total = seg_offset + front_sd.x_offset.to_f64()
+    let y_off = front_sd.y_offset.to_f64()
+    let dont_peg_top = (ld_flags & ML_DONTPEGTOP) != 0
+    let dont_peg_bot = (ld_flags & ML_DONTPEGBOTTOM) != 0
+
+    // Precompute fallback wall color once per seg (only used when WAD lacks TEXTURE1)
+    let proc_mid_rgb: (u8, u8, u8) = if !ctx.has_textures { wall_color_from_hash(hash_str(front_sd.middle_tex)) } else { (140, 130, 120) }
+    let proc_up_rgb: (u8, u8, u8) = if !ctx.has_textures { wall_color_from_hash(hash_str(front_sd.upper_tex)) } else { (140, 130, 120) }
+    let proc_lo_rgb: (u8, u8, u8) = if !ctx.has_textures { wall_color_from_hash(hash_str(front_sd.lower_tex)) } else { (140, 130, 120) }
+
+    // Linear interpolation of 1/z and u/z across screen X
+    let inv_z1 = 1.0 / z1
+    let inv_z2 = 1.0 / z2
+    let u_over_z1 = u1 * inv_z1
+    let u_over_z2 = u2 * inv_z2
+    let inv_dsx = 1.0 / (sx2 - sx1)
+    let d_inv_z = (inv_z2 - inv_z1) * inv_dsx
+    let d_u_over_z = (u_over_z2 - u_over_z1) * inv_dsx
+
+    let t_start = clamp_f64(((c0.to_f64() + 0.5) - sx1) * inv_dsx, 0.0, 1.0)
+    let inv_z = inv_z1 + t_start * (inv_z2 - inv_z1)
+    let u_over_z = u_over_z1 + t_start * (u_over_z2 - u_over_z1)
+
+    let inv_z_first = inv_z
+    let u_oz_first = u_over_z
+    let inv_z_last = inv_z
+    let u_oz_last = u_over_z
+
+    // Determine whether 2-sided wall is effectively closed (e.g. closed door!)
+    let is_portal = has_back
+    let portal_closed = is_portal && (b_ceil <= f_floor || b_floor >= f_ceil || b_ceil <= b_floor)
+    let sky_hack = is_portal && flat_ids.is_sky_ceil && b_is_sky_ceil
+
+    // Precompute vertical texture anchors
+    let mid_tex_h = texture_height_f64(assets, tex_ids.middle)
+    let up_tex_h = texture_height_f64(assets, tex_ids.upper)
+
+    let mid_v_anchor = if dont_peg_bot { f_floor + mid_tex_h } else { f_ceil }
+    let up_v_anchor = if dont_peg_top { f_ceil } else { b_ceil + up_tex_h }
+    let lo_v_anchor = if dont_peg_bot { f_ceil } else { b_floor }
+
+    let open_cols = open_cols_in
+    let ceil_h_diff = f_ceil - ctx.eye_z
+    let floor_h_diff = ctx.eye_z - f_floor
+    let has_upper_wall = is_portal && !sky_hack && (b_ceil < f_ceil)
+    let has_lower_wall = is_portal && (b_floor > f_floor)
+    let has_masked_mid = is_portal && !portal_closed && tex_ids.middle >= 0 && tex_ids.middle.to_u64() < assets.textures.len()
+
+    // Record DrawSeg clip pool for 2-sided portals (for sprite clipping & deferred masked midtex)
+    let record_drawseg = is_portal && !portal_closed && (has_upper_wall || has_lower_wall || has_masked_mid)
+    let clip_pool_start = scratch.clip_pool_top.len()
+
+    for col in c0..c1 {
+        let cur_inv_z = if inv_z < 0.000001 { 0.000001 } else { inv_z }
+        inv_z_last = cur_inv_z
+        u_oz_last = u_over_z
+
+        if scratch.solid_col[col] == 0 {
+            let perp_z = 1.0 / cur_inv_z
+            let scale = PROJ_Y * cur_inv_z
+            let top_c = scratch.top_clip[col]
+            let bot_c = scratch.bot_clip[col]
+
+            let y_fceil_f = HORIZON - (f_ceil - ctx.eye_z) * scale
+            let y_ffloor_f = HORIZON - (f_floor - ctx.eye_z) * scale
+            let y_fceil = clamp_i64(ceil_i64(y_fceil_f - 0.5), top_c, bot_c)
+            let y_ffloor = clamp_i64(ceil_i64(y_ffloor_f - 0.5), top_c, bot_c)
+
+            // 1) Draw front sector ceiling span [top_c .. y_fceil)
+            if y_fceil > top_c {
+                if flat_ids.is_sky_ceil {
+                    draw_sky_span(assets, ctx, col, top_c.to_u64(), y_fceil.to_u64(), scratch.col_angle_delta[col], scratch.active_pal, mut fb)
+                } else if ceil_h_diff > 0.01 {
+                    let cy1 = min_i64(y_fceil, VIEW_H.to_i64() / 2)
+                    if cy1 > top_c {
+                        draw_flat_span(
+                            assets, ctx, col, top_c.to_u64(), cy1.to_u64(),
+                            ceil_h_diff, scratch.col_ray_wx[col], scratch.col_ray_wy[col],
+                            f_light, flat_ids.ceiling_flat, f_sec_idx, true,
+                            scratch.row_scale, scratch.active_pal, mut fb
+                        )
+                    }
+                }
             }
 
-            let is_two_sided = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
-            if !is_two_sided {
-                if perp < best_dist {
-                    best_dist = perp
-                    found = true
-                    hit_u = u * det_sqrt(sx * sx + sy * sy)
-                    if ld.right_sidedef.to_u64() < map.sidedefs.len() {
-                        let sd = map.sidedefs[ld.right_sidedef.to_u64()]
-                        hit_tex_hash = hash_str(sd.middle_tex)
-                        let sec_idx = sd.sector.to_u64()
-                        if sec_idx < map.sectors.len() {
-                            hit_floor = map.sectors[sec_idx].floor_height.to_f64()
-                            hit_ceil = map.sectors[sec_idx].ceiling_height.to_f64()
-                            hit_light = map.sectors[sec_idx].light_level.to_f64()
+            // 2) Draw front sector floor span [y_ffloor .. bot_c)
+            if bot_c > y_ffloor {
+                if flat_ids.is_sky_floor {
+                    draw_sky_span(assets, ctx, col, y_ffloor.to_u64(), bot_c.to_u64(), scratch.col_angle_delta[col], scratch.active_pal, mut fb)
+                } else if floor_h_diff > 0.01 {
+                    let fy0 = max_i64(y_ffloor, VIEW_H.to_i64() / 2)
+                    if bot_c > fy0 {
+                        draw_flat_span(
+                            assets, ctx, col, fy0.to_u64(), bot_c.to_u64(),
+                            floor_h_diff, scratch.col_ray_wx[col], scratch.col_ray_wy[col],
+                            f_light, flat_ids.floor_flat, f_sec_idx, false,
+                            scratch.row_scale, scratch.active_pal, mut fb
+                        )
+                    }
+                }
+            }
+
+            let tex_u = u_over_z * perp_z + x_off_total
+            let cm_row = compute_colormap_row(f_light, perp_z)
+            let v_step = perp_z / PROJ_Y
+            let v_step_fp = f64_to_fixed(v_step)
+
+            if !is_portal {
+                // 1-sided solid wall: draw middle texture [y_fceil .. y_ffloor) and close column
+                if y_ffloor > y_fceil {
+                    let world_z_start = ctx.eye_z + (HORIZON - (y_fceil.to_f64() + 0.5)) / scale
+                    let v_start = mid_v_anchor - world_z_start + y_off
+                    draw_wall_column(
+                        assets, ctx, col, y_fceil.to_u64(), y_ffloor.to_u64(),
+                        tex_ids.middle, tex_u, f64_to_fixed(v_start), v_step_fp,
+                        cm_row, f_light, perp_z, proc_mid_rgb, scratch.active_pal, mut fb
+                    )
+                }
+                if perp_z < scratch.zbuf[col] {
+                    scratch.zbuf[col] = perp_z
+                }
+                scratch.top_clip[col] = VIEW_H.to_i64()
+                scratch.bot_clip[col] = 0
+                scratch.solid_col[col] = 1
+                open_cols = open_cols - 1
+            } else {
+                // 2-sided portal (or closed door)
+                let new_top = max_i64(top_c, y_fceil)
+                let new_bot = min_i64(bot_c, y_ffloor)
+
+                // Upper wall (between front_ceil and back_ceil)
+                if b_ceil < f_ceil {
+                    let y_bceil_f = HORIZON - (b_ceil - ctx.eye_z) * scale
+                    let y_bceil = clamp_i64(ceil_i64(y_bceil_f - 0.5), new_top, new_bot)
+                    if y_bceil > new_top {
+                        if sky_hack {
+                            draw_sky_span(assets, ctx, col, new_top.to_u64(), y_bceil.to_u64(), scratch.col_angle_delta[col], scratch.active_pal, mut fb)
+                        } else if tex_ids.upper >= 0 || !ctx.has_textures {
+                            let world_z_start = ctx.eye_z + (HORIZON - (new_top.to_f64() + 0.5)) / scale
+                            let v_start = up_v_anchor - world_z_start + y_off
+                            draw_wall_column(
+                                assets, ctx, col, new_top.to_u64(), y_bceil.to_u64(),
+                                tex_ids.upper, tex_u, f64_to_fixed(v_start), v_step_fp,
+                                cm_row, f_light, perp_z, proc_up_rgb, scratch.active_pal, mut fb
+                            )
+                        } else if flat_ids.is_sky_ceil {
+                            draw_sky_span(assets, ctx, col, new_top.to_u64(), y_bceil.to_u64(), scratch.col_angle_delta[col], scratch.active_pal, mut fb)
                         }
                     }
+                    new_top = max_i64(new_top, y_bceil)
+                }
+
+                // Lower wall (between back_floor and front_floor)
+                if b_floor > f_floor {
+                    let y_bfloor_f = HORIZON - (b_floor - ctx.eye_z) * scale
+                    let y_bfloor = clamp_i64(ceil_i64(y_bfloor_f - 0.5), new_top, new_bot)
+                    if new_bot > y_bfloor && (tex_ids.lower >= 0 || !ctx.has_textures) {
+                        let world_z_start = ctx.eye_z + (HORIZON - (y_bfloor.to_f64() + 0.5)) / scale
+                        let v_start = lo_v_anchor - world_z_start + y_off
+                        draw_wall_column(
+                            assets, ctx, col, y_bfloor.to_u64(), new_bot.to_u64(),
+                            tex_ids.lower, tex_u, f64_to_fixed(v_start), v_step_fp,
+                            cm_row, f_light, perp_z, proc_lo_rgb, scratch.active_pal, mut fb
+                        )
+                    }
+                    new_bot = min_i64(new_bot, y_bfloor)
+                }
+
+                scratch.top_clip[col] = new_top
+                scratch.bot_clip[col] = new_bot
+                if new_top >= new_bot || portal_closed {
+                    if perp_z < scratch.zbuf[col] {
+                        scratch.zbuf[col] = perp_z
+                    }
+                    scratch.top_clip[col] = VIEW_H.to_i64()
+                    scratch.bot_clip[col] = 0
+                    scratch.solid_col[col] = 1
+                    open_cols = open_cols - 1
                 }
             }
         }
 
-        if found {
-            let eye_z = pz + 41.0
-            let y_top_f = horizon - ((hit_ceil - eye_z) * proj_scale / best_dist)
-            let y_bot_f = horizon - ((hit_floor - eye_z) * proj_scale / best_dist)
-            let y0 = if y_top_f < 0.0 { 0 } else if y_top_f >= VIEW_H.to_f64() { VIEW_H } else { y_top_f.to_u64() }
-            let y1 = if y_bot_f < 0.0 { 0 } else if y_bot_f > VIEW_H.to_f64() { VIEW_H } else { y_bot_f.to_u64() }
+        if record_drawseg {
+            scratch.clip_pool_top.push(scratch.top_clip[col])
+            scratch.clip_pool_bot.push(scratch.bot_clip[col])
+        }
 
-            let (base_r, base_g, base_b) = wall_color_from_hash(hit_tex_hash)
-            let fog = clamp_f64(1.0 - best_dist / 900.0, 0.14, 1.0)
-            let light = clamp_f64(hit_light / 255.0, 0.2, 1.0) * fog
-            let u_tile = (hit_u.to_i64() / 16) % 2
+        inv_z = inv_z + d_inv_z
+        u_over_z = u_over_z + d_u_over_z
+    }
 
-            for y in y0..y1 {
-                let v_frac = if y_bot_f > y_top_f { (y.to_f64() - y_top_f) / (y_bot_f - y_top_f) } else { 0.0 }
-                let v_tile = ((v_frac * 8.0).to_i64()) % 2
-                let brick = if (u_tile + v_tile) % 2 == 0 { 1.0 } else { 0.86 }
-                let shade = light * brick
-                let r = clamp_u8_i64((base_r.to_f64() * shade).to_i64())
-                let g = clamp_u8_i64((base_g.to_f64() * shade).to_i64())
-                let b = clamp_u8_i64((base_b.to_f64() * shade).to_i64())
-                fb.set_pixel(col, y, r, g, b)
+    if record_drawseg {
+        let open_top_z = min_f64(f_ceil, b_ceil)
+        let open_bot_z = max_f64(f_floor, b_floor)
+        let masked_anchor = if dont_peg_bot { open_bot_z + mid_tex_h } else { open_top_z }
+        let avg_inv_z = 0.5 * (inv_z_first + inv_z_last)
+        let mid_depth = if avg_inv_z > 0.000001 { 1.0 / avg_inv_z } else { 1000000.0 }
+        scratch.drawsegs.push(DrawSeg {
+            x1: c0
+            x2: c1
+            inv_z1: inv_z_first
+            inv_z2: inv_z_last
+            u_over_z1: u_oz_first
+            u_over_z2: u_oz_last
+            clip_offset: clip_pool_start
+            mid_tex_id: if has_masked_mid { tex_ids.middle } else { -1 }
+            mid_v_anchor: masked_anchor
+            x_offset_total: x_off_total
+            y_offset: y_off
+            light_level: f_light
+            mid_depth
+        })
+    }
+
+    open_cols
+}
+
+/// Fallback when a map lacks SEGS/SSECTORS/NODES: renders linedefs front-to-back.
+priv fn render_linedefs_fallback(
+    map: MapData,
+    assets: AssetStore,
+    heights: SectorHeights,
+    ctx: ViewCtx,
+    mut scratch: RenderScratch,
+    mut fb: Framebuffer
+) -> () {
+    let n = map.linedefs.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let dists: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let ld = map.linedefs[i]
+        let v1 = ld.v1.to_u64()
+        let v2 = ld.v2.to_u64()
+        if v1 >= map.vertices.len() || v2 >= map.vertices.len() {
+            continue
+        }
+        let mx = 0.5 * (map.vertices[v1].x.to_f64() + map.vertices[v2].x.to_f64()) - ctx.px
+        let my = 0.5 * (map.vertices[v1].y.to_f64() + map.vertices[v2].y.to_f64()) - ctx.py
+        let d2 = mx * mx + my * my
+        order.push(i)
+        dists.push(d2)
+    }
+    // Insertion sort nearest-first
+    let m = order.len()
+    for i in 1..m {
+        let key_idx = order[i]
+        let key_d = dists[i]
+        let j = i
+        while j > 0 && dists[j - 1] > key_d {
+            order[j] = order[j - 1]
+            dists[j] = dists[j - 1]
+            j = j - 1
+        }
+        order[j] = key_idx
+        dists[j] = key_d
+    }
+    let open_cols: u64 = SCREEN_W
+    for i in 0..m {
+        if open_cols == 0 {
+            break
+        }
+        let ld = map.linedefs[order[i]]
+        let v1 = map.vertices[ld.v1.to_u64()]
+        let v2 = map.vertices[ld.v2.to_u64()]
+        let has_left = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
+        if ld.right_sidedef != 65535 && ld.right_sidedef.to_u64() < map.sidedefs.len() {
+            open_cols = render_wall_segment(
+                map, assets, heights, ctx,
+                v1.x.to_f64(), v1.y.to_f64(), v2.x.to_f64(), v2.y.to_f64(),
+                ld.flags, ld.right_sidedef.to_u64(), has_left,
+                if has_left { ld.left_sidedef.to_u64() } else { 0 },
+                0.0, open_cols, mut scratch, mut fb
+            )
+            // Also try reverse orientation for non-standard 1-sided test maps
+            if !has_left {
+                open_cols = render_wall_segment(
+                    map, assets, heights, ctx,
+                    v2.x.to_f64(), v2.y.to_f64(), v1.x.to_f64(), v1.y.to_f64(),
+                    ld.flags, ld.right_sidedef.to_u64(), false, 0,
+                    0.0, open_cols, mut scratch, mut fb
+                )
             }
+        }
+        if has_left && ld.right_sidedef != 65535 && ld.right_sidedef.to_u64() < map.sidedefs.len() {
+            open_cols = render_wall_segment(
+                map, assets, heights, ctx,
+                v2.x.to_f64(), v2.y.to_f64(), v1.x.to_f64(), v1.y.to_f64(),
+                ld.flags, ld.left_sidedef.to_u64(), true, ld.right_sidedef.to_u64(),
+                0.0, open_cols, mut scratch, mut fb
+            )
+        }
+    }
+}
+
+priv fn draw_wall_column(
+    assets: AssetStore,
+    ctx: ViewCtx,
+    col: u64,
+    y0: u64,
+    y1: u64,
+    tex_id: i32,
+    tex_u: f64,
+    v_start_fp: i64,
+    v_step_fp: i64,
+    cm_row: u64,
+    light_level: i64,
+    perp_z: f64,
+    proc_rgb: (u8, u8, u8),
+    pal: Vec<Rgb>,
+    mut fb: Framebuffer
+) -> () {
+    if y0 >= y1 || col >= SCREEN_W {
+        return
+    }
+    if tex_id >= 0 && tex_id.to_u64() < assets.textures.len() {
+        let tex = assets.textures[tex_id.to_u64()]
+        let tex_w = tex.width.to_u64()
+        let tex_h = tex.height.to_u64()
+        if tex_w > 0 && tex_h > 0 && tex.pixels.len() >= tex_w * tex_h {
+            let tx = mod_pos_i64(floor_i64(tex_u), tex_w.to_i64())
+            let col_base = tx * tex_h
+            let tex_h_fp = tex_h.to_i64() << 16
+            let v_fp = v_start_fp % tex_h_fp
+            if v_fp < 0 {
+                v_fp = v_fp + tex_h_fp
+            }
+            let cm_base = cm_row << 8
+            let has_cm = ctx.has_colormap
+            let p = (y0 * SCREEN_W + col) * 4
+            for _ in y0..y1 {
+                let ty = (v_fp >> 16).to_u64()
+                let ty_safe = if ty >= tex_h { ty % tex_h } else { ty }
+                let raw = tex.pixels[col_base + ty_safe].to_u64()
+                let lit = if has_cm { assets.colormaps[cm_base + raw].to_u64() } else { raw }
+                let rgb = pal[lit]
+                fb.rgba[p] = rgb.r
+                fb.rgba[p + 1] = rgb.g
+                fb.rgba[p + 2] = rgb.b
+                fb.rgba[p + 3] = 255
+                p = p + 1280
+                v_fp = v_fp + v_step_fp
+                if v_fp >= tex_h_fp {
+                    v_fp = v_fp - tex_h_fp
+                    if v_fp >= tex_h_fp {
+                        v_fp = v_fp % tex_h_fp
+                    }
+                }
+            }
+            return
         }
     }
 
-    // Classic Doom-style status bar (y = 168..200)
+    // Procedural deterministic brick/panel fallback (for demo WAD without TEXTURE1)
+    let (br, bg, bb) = proc_rgb
+    let fog = clamp_f64(1.0 - perp_z / 960.0, 0.16, 1.0)
+    let shade_base = clamp_f64(light_level.to_f64() / 255.0, 0.22, 1.0) * fog
+    let u_px = mod_pos_i64(floor_i64(tex_u), 64)
+    let v_fp = v_start_fp
+    let p = (y0 * SCREEN_W + col) * 4
+    for _ in y0..y1 {
+        let v_px = mod_pos_i64(v_fp >> 16, 64)
+        let row_band = v_px / 16
+        let brick_u = (u_px + (row_band & 1) * 16) % 32
+        let mortar = (v_px % 16) == 0 || brick_u == 0
+        let panel = if mortar { 0.62 } else if ((u_px / 16 + row_band) & 1) == 0 { 1.0 } else { 0.90 }
+        let s = shade_base * panel
+        fb.rgba[p] = clamp_u8_i64((br.to_f64() * s).to_i64())
+        fb.rgba[p + 1] = clamp_u8_i64((bg.to_f64() * s).to_i64())
+        fb.rgba[p + 2] = clamp_u8_i64((bb.to_f64() * s).to_i64())
+        fb.rgba[p + 3] = 255
+        p = p + 1280
+        v_fp = v_fp + v_step_fp
+    }
+}
+
+priv fn draw_flat_span(
+    assets: AssetStore,
+    ctx: ViewCtx,
+    col: u64,
+    y0: u64,
+    y1: u64,
+    height_diff: f64,
+    rwx: f64,
+    rwy: f64,
+    sector_light: i64,
+    flat_id: i32,
+    sector_idx: u64,
+    is_ceil: bool,
+    row_scale: Vec<f64>,
+    pal: Vec<Rgb>,
+    mut fb: Framebuffer
+) -> () {
+    if y0 >= y1 || col >= SCREEN_W {
+        return
+    }
+    let fullbright = sector_light >= 255
+    let clamped_light = clamp_i64(sector_light, 0, 255)
+    let base_dark = (255 - clamped_light) * 26 / 255
+    let px = ctx.px
+    let py = ctx.py
+    let p = (y0 * SCREEN_W + col) * 4
+
+    if flat_id >= 0 && flat_id.to_u64() < assets.flats.len() {
+        let flat = assets.flats[flat_id.to_u64()]
+        if flat.pixels.len() >= 4096 {
+            let has_cm = ctx.has_colormap
+            for y in y0..y1 {
+                let dist = height_diff * row_scale[y]
+                let wx = px + dist * rwx
+                let wy = py + dist * rwy
+                let tx = (wx + FLAT_BIAS).to_u64() & 63
+                let ty = (FLAT_BIAS - wy).to_u64() & 63
+                let raw = flat.pixels[(ty << 6) | tx].to_u64()
+                let cm_row = if fullbright {
+                    0
+                } else {
+                    let dist_add = min_i64((dist * 0.012).to_i64() - 2, 18)
+                    clamp_i64(base_dark + dist_add, 0, 31).to_u64()
+                }
+                let lit = if has_cm { assets.colormaps[(cm_row << 8) + raw].to_u64() } else { raw }
+                let rgb = pal[lit]
+                fb.rgba[p] = rgb.r
+                fb.rgba[p + 1] = rgb.g
+                fb.rgba[p + 2] = rgb.b
+                fb.rgba[p + 3] = 255
+                p = p + 1280
+            }
+            return
+        }
+    }
+
+    // Procedural world-space 64x64 tiled flat fallback (for demo WAD without F_START flats)
+    let light_scale = clamp_f64(sector_light.to_f64() / 255.0, 0.2, 1.0)
+    let base_r: f64 = if is_ceil { 64.0 } else if (sector_idx & 1) == 0 { 88.0 } else { 112.0 }
+    let base_g: f64 = if is_ceil { 66.0 } else if (sector_idx & 1) == 0 { 82.0 } else { 78.0 }
+    let base_b: f64 = if is_ceil { 74.0 } else if (sector_idx & 1) == 0 { 76.0 } else { 66.0 }
+
+    for y in y0..y1 {
+        let dist = height_diff * row_scale[y]
+        let wx = px + dist * rwx
+        let wy = py + dist * rwy
+        let tx = (wx + FLAT_BIAS).to_u64() & 63
+        let ty = (FLAT_BIAS - wy).to_u64() & 63
+        let border = tx == 0 || ty == 0 || tx == 32 || ty == 32
+        let tile = if border { 0.72 } else if (((tx >> 5) + (ty >> 5)) & 1) == 0 { 1.0 } else { 0.88 }
+        let fog = clamp_f64(1.0 - dist / 960.0, 0.16, 1.0)
+        let s = light_scale * fog * tile
+        fb.rgba[p] = clamp_u8_i64((base_r * s).to_i64())
+        fb.rgba[p + 1] = clamp_u8_i64((base_g * s).to_i64())
+        fb.rgba[p + 2] = clamp_u8_i64((base_b * s).to_i64())
+        fb.rgba[p + 3] = 255
+        p = p + 1280
+    }
+}
+
+priv fn draw_sky_span(
+    assets: AssetStore,
+    ctx: ViewCtx,
+    col: u64,
+    y0: u64,
+    y1: u64,
+    col_angle_delta: f64,
+    pal: Vec<Rgb>,
+    mut fb: Framebuffer
+) -> () {
+    if y0 >= y1 || col >= SCREEN_W {
+        return
+    }
+    let sky_angle = ctx.angle + col_angle_delta
+    let p = (y0 * SCREEN_W + col) * 4
+
+    if ctx.sky_tex_id >= 0 && ctx.sky_tex_id.to_u64() < assets.textures.len() {
+        let tex = assets.textures[ctx.sky_tex_id.to_u64()]
+        let tex_w = tex.width.to_u64()
+        let tex_h = tex.height.to_u64()
+        if tex_w > 0 && tex_h > 0 && tex.pixels.len() >= tex_w * tex_h {
+            // Classic DOOM sky: 256 texels per 90 degrees (1024 texels per full 360 deg)
+            let sky_u = mod_pos_i64(floor_i64(-(sky_angle * (256.0 / HALF_PI))), tex_w.to_i64())
+            let col_base = sky_u * tex_h
+            for y in y0..y1 {
+                let ty = (y + 16) % tex_h
+                let raw = tex.pixels[col_base + ty].to_u64()
+                let rgb = pal[raw]
+                fb.rgba[p] = rgb.r
+                fb.rgba[p + 1] = rgb.g
+                fb.rgba[p + 2] = rgb.b
+                fb.rgba[p + 3] = 255
+                p = p + 1280
+            }
+            return
+        }
+    }
+
+    // Procedural parallax sky with mountain ridge silhouette (for demo WAD without SKY1)
+    let ridge_h = 56.0 + 14.0 * det_sin(sky_angle * 3.0) + 7.0 * det_cos(sky_angle * 7.0)
+    let ridge_y = clamp_i64(ridge_h.to_i64(), 24, 84).to_u64()
+    for y in y0..y1 {
+        if y >= ridge_y {
+            let d = (y - ridge_y).to_i64()
+            fb.rgba[p] = clamp_u8_i64(42 - d / 2)
+            fb.rgba[p + 1] = clamp_u8_i64(36 - d / 2)
+            fb.rgba[p + 2] = clamp_u8_i64(48 - d / 2)
+        } else {
+            let t = y.to_f64() / 84.0
+            fb.rgba[p] = clamp_u8_i64((28.0 + t * 110.0).to_i64())
+            fb.rgba[p + 1] = clamp_u8_i64((34.0 + t * 62.0).to_i64())
+            fb.rgba[p + 2] = clamp_u8_i64((68.0 + t * 44.0).to_i64())
+        }
+        fb.rgba[p + 3] = 255
+        p = p + 1280
+    }
+}
+
+priv fn render_sprites_and_masked(
+    map: MapData,
+    assets: AssetStore,
+    ctx: ViewCtx,
+    sprites: Vec<RenderSprite>,
+    mut scratch: RenderScratch,
+    mut fb: Framebuffer
+) -> () {
+    // 1. Project & filter visible sprites
+    for spr in sprites {
+        let dx = spr.x - ctx.px
+        let dy = spr.y - ctx.py
+        let cam_z = dx * ctx.fwd_x + dy * ctx.fwd_y
+        if cam_z < 4.0 {
+            continue
+        }
+        let cam_x = dx * ctx.right_x + dy * ctx.right_y
+        if abs_f64(cam_x) > cam_z * 1.6 + 128.0 {
+            continue
+        }
+        let resolved_id = resolve_sprite_index(assets, spr.sprite_name)
+        let .Some(s_idx) = resolved_id else {
+            continue
+        }
+        let light = if spr.light_override >= 0 {
+            spr.light_override.to_i64()
+        } else {
+            match sector_at(map, spr.x, spr.y) {
+                .Some(sec) => if sec < map.sectors.len() { map.sectors[sec].light_level.to_i64() } else { 192 }
+                .None => 192
+            }
+        }
+        scratch.vis_sprites.push(VisSprite {
+            sprite_idx: s_idx
+            cam_x
+            cam_z
+            world_z: spr.z
+            flip: spr.flip
+            light_level: light
+        })
+    }
+
+    // 2. Sort visible sprites back-to-front (largest cam_z first) via insertion sort
+    let n = scratch.vis_sprites.len()
+    for i in 1..n {
+        let key = scratch.vis_sprites[i]
+        let j = i
+        while j > 0 && scratch.vis_sprites[j - 1].cam_z < key.cam_z {
+            scratch.vis_sprites[j] = scratch.vis_sprites[j - 1]
+            j = j - 1
+        }
+        scratch.vis_sprites[j] = key
+    }
+
+    // 3. Collect indices of drawsegs that have masked middle textures (already front-to-back,
+    //    so reverse order is back-to-front)
+    let masked_indices: Vec<u64> = []
+    let ds_len = scratch.drawsegs.len()
+    let rev = ds_len
+    while rev > 0 {
+        rev = rev - 1
+        if scratch.drawsegs[rev].mid_tex_id >= 0 {
+            masked_indices.push(rev)
+        }
+    }
+
+    // Merge-draw sprites and masked drawsegs in back-to-front order
+    let si: u64 = 0
+    let mi: u64 = 0
+    while si < n || mi < masked_indices.len() {
+        let draw_sprite_next = if si >= n {
+            false
+        } else if mi >= masked_indices.len() {
+            true
+        } else {
+            scratch.vis_sprites[si].cam_z >= scratch.drawsegs[masked_indices[mi]].mid_depth
+        }
+        if draw_sprite_next {
+            draw_vis_sprite(assets, ctx, scratch.vis_sprites[si], scratch, mut fb)
+            si = si + 1
+        } else {
+            draw_masked_drawseg(assets, ctx, scratch.drawsegs[masked_indices[mi]], scratch, mut fb)
+            mi = mi + 1
+        }
+    }
+}
+
+priv fn draw_vis_sprite(
+    assets: AssetStore,
+    ctx: ViewCtx,
+    vs: VisSprite,
+    scratch: RenderScratch,
+    mut fb: Framebuffer
+) -> () {
+    if vs.sprite_idx >= assets.sprites.len() {
+        return
+    }
+    let patch = assets.sprites[vs.sprite_idx]
+    let pw = patch.width.to_u64()
+    let ph = patch.height.to_u64()
+    if pw == 0 || ph == 0 || patch.pixels.len() < pw * ph || patch.opaque.len() < pw * ph {
+        return
+    }
+
+    let scale = PROJ_Y / vs.cam_z
+    let sx_center = HALF_W + (vs.cam_x * PROJ_X) / vs.cam_z
+    let left_off = patch.left_offset.to_f64()
+    let sx_left = if vs.flip {
+        sx_center - (pw.to_f64() - left_off) * scale
+    } else {
+        sx_center - left_off * scale
+    }
+    let sx_right = sx_left + pw.to_f64() * scale
+    if sx_right <= 0.0 || sx_left >= SCREEN_W.to_f64() || sx_right <= sx_left {
+        return
+    }
+
+    let top_off = if patch.top_offset == 0 { ph.to_f64() } else { patch.top_offset.to_f64() }
+    let sy_top = HORIZON - (vs.world_z + top_off - ctx.eye_z) * scale
+    let sy_bot = sy_top + ph.to_f64() * scale
+    if sy_bot <= 0.0 || sy_top >= VIEW_H.to_f64() || sy_bot <= sy_top {
+        return
+    }
+
+    let col0 = clamp_i64(ceil_i64(sx_left - 0.5), 0, SCREEN_W.to_i64()).to_u64()
+    let col1 = clamp_i64(ceil_i64(sx_right - 0.5), 0, SCREEN_W.to_i64()).to_u64()
+    if col0 >= col1 {
+        return
+    }
+
+    let inv_scale = 1.0 / scale
+    let v_step_fp = f64_to_fixed(inv_scale)
+    let cm_row = compute_colormap_row(vs.light_level, vs.cam_z)
+    let cm_base = cm_row << 8
+    let has_cm = ctx.has_colormap
+    let pal = scratch.active_pal
+    let ds_count = scratch.drawsegs.len()
+
+    for col in col0..col1 {
+        // 1-sided solid wall depth test
+        if vs.cam_z >= scratch.zbuf[col] {
+            continue
+        }
+
+        // Clip vertically against closer 2-sided portal drawsegs (doors, windows, steps)
+        let cy0: i64 = 0
+        let cy1: i64 = VIEW_H.to_i64()
+        for di in 0..ds_count {
+            let ds = scratch.drawsegs[di]
+            if col >= ds.x1 && col < ds.x2 {
+                let span = (ds.x2 - ds.x1).to_f64()
+                let t = if span > 1.0 { (col - ds.x1).to_f64() / (span - 1.0) } else { 0.0 }
+                let ds_inv_z = ds.inv_z1 + t * (ds.inv_z2 - ds.inv_z1)
+                let ds_z = if ds_inv_z > 0.000001 { 1.0 / ds_inv_z } else { 1000000.0 }
+                if ds_z < vs.cam_z {
+                    let pool_i = ds.clip_offset + (col - ds.x1)
+                    if pool_i < scratch.clip_pool_top.len() {
+                        let dt = scratch.clip_pool_top[pool_i]
+                        let db = scratch.clip_pool_bot[pool_i]
+                        if dt > cy0 { cy0 = dt }
+                        if db < cy1 { cy1 = db }
+                    }
+                }
+            }
+        }
+        if cy0 >= cy1 {
+            continue
+        }
+
+        let y0 = clamp_i64(ceil_i64(sy_top - 0.5), cy0, cy1).to_u64()
+        let y1 = clamp_i64(ceil_i64(sy_bot - 0.5), cy0, cy1).to_u64()
+        if y0 >= y1 {
+            continue
+        }
+
+        let u_f = ((col.to_f64() + 0.5) - sx_left) * inv_scale
+        let u_raw = clamp_i64(floor_i64(u_f), 0, (pw - 1).to_i64()).to_u64()
+        let tx = if vs.flip { (pw - 1) - u_raw } else { u_raw }
+        let col_base = tx * ph
+
+        let v_start = ((y0.to_f64() + 0.5) - sy_top) * inv_scale
+        let v_fp = f64_to_fixed(v_start)
+        let p = (y0 * SCREEN_W + col) * 4
+
+        for _ in y0..y1 {
+            let ty_i = v_fp >> 16
+            if ty_i >= 0 && ty_i.to_u64() < ph {
+                let pidx = col_base + ty_i.to_u64()
+                if patch.opaque[pidx] != 0 {
+                    let raw = patch.pixels[pidx].to_u64()
+                    let lit = if has_cm { assets.colormaps[cm_base + raw].to_u64() } else { raw }
+                    let rgb = pal[lit]
+                    fb.rgba[p] = rgb.r
+                    fb.rgba[p + 1] = rgb.g
+                    fb.rgba[p + 2] = rgb.b
+                    fb.rgba[p + 3] = 255
+                }
+            }
+            p = p + 1280
+            v_fp = v_fp + v_step_fp
+        }
+    }
+}
+
+priv fn draw_masked_drawseg(
+    assets: AssetStore,
+    ctx: ViewCtx,
+    ds: DrawSeg,
+    scratch: RenderScratch,
+    mut fb: Framebuffer
+) -> () {
+    if ds.mid_tex_id < 0 || ds.mid_tex_id.to_u64() >= assets.textures.len() || ds.x1 >= ds.x2 {
+        return
+    }
+    let tex = assets.textures[ds.mid_tex_id.to_u64()]
+    let tw = tex.width.to_u64()
+    let th = tex.height.to_u64()
+    if tw == 0 || th == 0 || tex.pixels.len() < tw * th || tex.opaque.len() < tw * th {
+        return
+    }
+
+    let span = ds.x2 - ds.x1
+    let inv_span = if span > 1 { 1.0 / (span - 1).to_f64() } else { 0.0 }
+    let has_cm = ctx.has_colormap
+    let pal = scratch.active_pal
+
+    for k in 0..span {
+        let col = ds.x1 + k
+        let pool_i = ds.clip_offset + k
+        if pool_i >= scratch.clip_pool_top.len() {
+            break
+        }
+        let cy0 = scratch.clip_pool_top[pool_i]
+        let cy1 = scratch.clip_pool_bot[pool_i]
+        if cy0 >= cy1 {
+            continue
+        }
+        let t = k.to_f64() * inv_span
+        let inv_z = ds.inv_z1 + t * (ds.inv_z2 - ds.inv_z1)
+        if inv_z <= 0.000001 {
+            continue
+        }
+        let perp_z = 1.0 / inv_z
+        if perp_z >= scratch.zbuf[col] {
+            continue
+        }
+        let scale = PROJ_Y * inv_z
+        let u_oz = ds.u_over_z1 + t * (ds.u_over_z2 - ds.u_over_z1)
+        let tex_u = u_oz * perp_z + ds.x_offset_total
+        let tx = mod_pos_i64(floor_i64(tex_u), tw.to_i64())
+        let col_base = tx * th
+
+        let cm_row = compute_colormap_row(ds.light_level, perp_z)
+        let cm_base = cm_row << 8
+        let v_step_fp = f64_to_fixed(perp_z / PROJ_Y)
+
+        // Masked middle textures do NOT repeat vertically; clamp screen span to [0, th)
+        let top_z = ds.mid_v_anchor + ds.y_offset
+        let bot_z = top_z - th.to_f64()
+        let sy_top = HORIZON - (top_z - ctx.eye_z) * scale
+        let sy_bot = HORIZON - (bot_z - ctx.eye_z) * scale
+        let y0 = clamp_i64(ceil_i64(sy_top - 0.5), cy0, cy1).to_u64()
+        let y1 = clamp_i64(ceil_i64(sy_bot - 0.5), cy0, cy1).to_u64()
+        if y0 >= y1 {
+            continue
+        }
+
+        let world_z_start = ctx.eye_z + (HORIZON - (y0.to_f64() + 0.5)) / scale
+        let v_start = top_z - world_z_start
+        let v_fp = f64_to_fixed(v_start)
+        let p = (y0 * SCREEN_W + col) * 4
+
+        for _ in y0..y1 {
+            let ty_i = v_fp >> 16
+            if ty_i >= 0 && ty_i.to_u64() < th {
+                let pidx = col_base + ty_i.to_u64()
+                if tex.opaque[pidx] != 0 {
+                    let raw = tex.pixels[pidx].to_u64()
+                    let lit = if has_cm { assets.colormaps[cm_base + raw].to_u64() } else { raw }
+                    let rgb = pal[lit]
+                    fb.rgba[p] = rgb.r
+                    fb.rgba[p + 1] = rgb.g
+                    fb.rgba[p + 2] = rgb.b
+                    fb.rgba[p + 3] = 255
+                }
+            }
+            p = p + 1280
+            v_fp = v_fp + v_step_fp
+        }
+    }
+}
+
+priv fn resolve_sprite_index(assets: AssetStore, name: str) -> Option<u64> {
+    if name.is_empty() {
+        return .None
+    }
+    if assets.find_sprite(name) is .Some(idx) {
+        return .Some(idx)
+    }
+    // Fallback: try 4-char prefix + frame char + rotation 0 or 1 via sprite_lookup
+    if name.len() >= 5 {
+        let prefix = name[0..4]
+        let frame = name.byte(4)
+        let rot: u8 = if name.len() >= 6 && name.byte(5) >= '0' && name.byte(5) <= '8' {
+            name.byte(5) - '0'
+        } else {
+            0
+        }
+        if assets.find_sprite_frame(prefix, frame, rot) is .Some(sref) {
+            return .Some(sref.id)
+        }
+        if rot != 0 {
+            if assets.find_sprite_frame(prefix, frame, 0) is .Some(sref) {
+                return .Some(sref.id)
+            }
+        }
+        if rot != 1 {
+            if assets.find_sprite_frame(prefix, frame, 1) is .Some(sref) {
+                return .Some(sref.id)
+            }
+        }
+    }
+    .None
+}
+
+priv fn draw_weapon_overlay(
+    assets: AssetStore,
+    weapon: RenderWeapon,
+    sector_light: i64,
+    has_colormap: bool,
+    pal: Vec<Rgb>,
+    mut fb: Framebuffer
+) -> () {
+    let drew_real = false
+    if !weapon.sprite_name.is_empty() {
+        if resolve_sprite_index(assets, weapon.sprite_name) is .Some(idx) {
+            let patch = assets.sprites[idx]
+            let dx = floor_i64(weapon.bob_x) - patch.left_offset.to_i64()
+            let dy = 32 + floor_i64(weapon.bob_y) - patch.top_offset.to_i64()
+            let cm_row = if !weapon.flash_sprite.is_empty() { 0 } else { compute_colormap_row(sector_light, 40.0) }
+            blit_patch_clipped(patch, dx, dy, VIEW_H, cm_row, assets, has_colormap, pal, mut fb)
+            drew_real = true
+        }
+    }
+    if !weapon.flash_sprite.is_empty() {
+        if resolve_sprite_index(assets, weapon.flash_sprite) is .Some(fidx) {
+            let fpatch = assets.sprites[fidx]
+            let dx = floor_i64(weapon.bob_x) - fpatch.left_offset.to_i64()
+            let dy = 32 + floor_i64(weapon.bob_y) - fpatch.top_offset.to_i64()
+            blit_patch_clipped(fpatch, dx, dy, VIEW_H, 0, assets, has_colormap, pal, mut fb)
+        }
+    }
+    if !drew_real && !weapon.sprite_name.is_empty() {
+        // Crisp procedural pistol/shotgun silhouette for demo WAD
+        draw_procedural_weapon(weapon, mut fb)
+    }
+}
+
+priv fn draw_procedural_weapon(weapon: RenderWeapon, mut fb: Framebuffer) -> () {
+    let cx = 160 + floor_i64(weapon.bob_x)
+    let base_y = VIEW_H.to_i64() + floor_i64(weapon.bob_y)
+    // Muzzle flash
+    if !weapon.flash_sprite.is_empty() {
+        for dy in 0..16 {
+            let dy_i = dy.to_i64()
+            let w: i64 = 14 - dy_i / 2
+            let y = base_y - 46 + dy_i
+            if y >= 0 && y < VIEW_H.to_i64() {
+                let w2 = (w * 2).to_u64()
+                for dx in 0..w2 {
+                    let x = cx - w + dx.to_i64()
+                    if x >= 0 && x < SCREEN_W.to_i64() {
+                        fb.set_pixel(x.to_u64(), y.to_u64(), 255, 220, 80)
+                    }
+                }
+            }
+        }
+    }
+    // Barrel
+    for row in 0..34 {
+        let row_i = row.to_i64()
+        let y = base_y - 34 + row_i
+        if y < 0 || y >= VIEW_H.to_i64() {
+            continue
+        }
+        let half_w: i64 = if row < 12 { 6 } else if row < 22 { 9 } else { 13 }
+        let span = (half_w * 2).to_u64()
+        for dx in 0..span {
+            let dx_i = dx.to_i64()
+            let x = cx - half_w + dx_i
+            if x >= 0 && x < SCREEN_W.to_i64() {
+                let edge = dx_i == 0 || dx_i == half_w * 2 - 1
+                let hi = dx_i == half_w - 2 || dx_i == half_w - 1
+                let shade: u8 = if edge { 42 } else if hi { 148 } else { 88 }
+                fb.set_pixel(x.to_u64(), y.to_u64(), shade, shade, shade + 6)
+            }
+        }
+    }
+}
+
+priv fn draw_crosshair(mut fb: Framebuffer) -> () {
+    let cx = SCREEN_W / 2
+    let cy = VIEW_H / 2
+    for d in 1..4 {
+        fb.set_pixel(cx + d, cy, 230, 64, 64)
+        fb.set_pixel(cx - d, cy, 230, 64, 64)
+        fb.set_pixel(cx, cy + d, 230, 64, 64)
+        fb.set_pixel(cx, cy - d, 230, 64, 64)
+    }
+}
+
+priv fn apply_rgb_flash_tint(pain_timer: u8, pickup_timer: u8, mut fb: Framebuffer) -> () {
+    let total = SCREEN_W * VIEW_H
+    if pain_timer > 0 {
+        let strength = clamp_i64(pain_timer.to_i64() * 14, 24, 140)
+        let inv = 256 - strength
+        for i in 0..total {
+            let p = i * 4
+            let r = (fb.rgba[p].to_i64() * inv + 230 * strength) >> 8
+            let g = (fb.rgba[p + 1].to_i64() * inv + 18 * strength) >> 8
+            let b = (fb.rgba[p + 2].to_i64() * inv + 18 * strength) >> 8
+            fb.rgba[p] = clamp_u8_i64(r)
+            fb.rgba[p + 1] = clamp_u8_i64(g)
+            fb.rgba[p + 2] = clamp_u8_i64(b)
+        }
+    } else if pickup_timer > 0 {
+        let strength = clamp_i64(pickup_timer.to_i64() * 12, 20, 100)
+        let inv = 256 - strength
+        for i in 0..total {
+            let p = i * 4
+            let r = (fb.rgba[p].to_i64() * inv + 235 * strength) >> 8
+            let g = (fb.rgba[p + 1].to_i64() * inv + 205 * strength) >> 8
+            let b = (fb.rgba[p + 2].to_i64() * inv + 64 * strength) >> 8
+            fb.rgba[p] = clamp_u8_i64(r)
+            fb.rgba[p + 1] = clamp_u8_i64(g)
+            fb.rgba[p + 2] = clamp_u8_i64(b)
+        }
+    }
+}
+
+priv fn draw_status_bar(assets: AssetStore, hud: RenderHud, pal: Vec<Rgb>, mut fb: Framebuffer) -> () {
+    if assets.find_patch("STBAR") is .Some(stbar_id) {
+        let stbar = assets.patches[stbar_id]
+        blit_patch_raw(stbar, 0, VIEW_H.to_i64(), SCREEN_H, pal, mut fb)
+        if assets.find_patch("STARMS") is .Some(arms_id) {
+            blit_patch_raw(assets.patches[arms_id], 104, VIEW_H.to_i64(), SCREEN_H, pal, mut fb)
+        }
+
+        // Classic DOOM STBAR number coordinates:
+        // AMMO (right-aligned at x=44, y=171), HEALTH (x=90, y=171 + %), ARMOR (x=221, y=171 + %)
+        draw_stbar_number(assets, hud.ammo, 44, 171, pal, mut fb)
+        draw_stbar_number(assets, hud.health, 90, 171, pal, mut fb)
+        if assets.find_patch("STTPRCNT") is .Some(pid) {
+            blit_patch_raw(assets.patches[pid], 90, 171, SCREEN_H, pal, mut fb)
+            blit_patch_raw(assets.patches[pid], 221, 171, SCREEN_H, pal, mut fb)
+        }
+        draw_stbar_number(assets, hud.armor, 221, 171, pal, mut fb)
+
+        // ARMS indicators (weapons 2, 3, 4)
+        draw_stbar_arms_digit(assets, "2", hud.weapon == 2, 111, 172, pal, mut fb)
+        draw_stbar_arms_digit(assets, "3", hud.weapon == 3, 123, 172, pal, mut fb)
+        draw_stbar_arms_digit(assets, "4", hud.weapon == 4, 135, 172, pal, mut fb)
+
+        // Player face at (143, 168)
+        let face_name = pick_face_patch_name(hud.health, hud.pain_timer)
+        if assets.find_patch(face_name) is .Some(fid) {
+            blit_patch_raw(assets.patches[fid], 143, 168, SCREEN_H, pal, mut fb)
+        } else if assets.find_patch("STFST00") is .Some(fid) {
+            blit_patch_raw(assets.patches[fid], 143, 168, SCREEN_H, pal, mut fb)
+        }
+
+        // Keycard icons at x=239
+        if (hud.keys_mask & 1) != 0 {
+            if assets.find_patch("STKEYS0") is .Some(kid) {
+                blit_patch_raw(assets.patches[kid], 239, 171, SCREEN_H, pal, mut fb)
+            }
+        }
+        if (hud.keys_mask & 2) != 0 {
+            if assets.find_patch("STKEYS1") is .Some(kid) {
+                blit_patch_raw(assets.patches[kid], 239, 181, SCREEN_H, pal, mut fb)
+            }
+        }
+        if (hud.keys_mask & 4) != 0 {
+            if assets.find_patch("STKEYS2") is .Some(kid) {
+                blit_patch_raw(assets.patches[kid], 239, 191, SCREEN_H, pal, mut fb)
+            }
+        }
+        return
+    }
+
+    // Clean pixel-font DOOM status bar fallback for demo WAD (no STBAR lump)
     for y in VIEW_H..SCREEN_H {
         for x in 0..SCREEN_W {
             let border = y == VIEW_H || y == SCREEN_H - 1 || x == 0 || x == SCREEN_W - 1
+            let divider = x == 64 || x == 134 || x == 204 || x == 256
             if border {
-                fb.set_pixel(x, y, 120, 26, 26)
+                fb.set_pixel(x, y, 132, 32, 32)
+            } else if divider {
+                fb.set_pixel(x, y, 28, 26, 30)
             } else {
-                let grain = ((x * 7 + y * 13) % 16).to_u8()
-                fb.set_pixel(x, y, 48 + grain, 44 + grain, 44 + grain)
+                let grain = ((x * 7 + y * 13) % 12).to_u8()
+                fb.set_pixel(x, y, 44 + grain, 42 + grain, 46 + grain)
             }
         }
     }
+    draw_text_5x7(8, 172, "AMMO", 180, 180, 180, mut fb)
+    draw_num_5x7(10, 183, hud.ammo, 232, 64, 52, mut fb)
 
-    // Center crosshair
-    let cx = SCREEN_W / 2
-    let cy = VIEW_H / 2
-    for d in 0..4 {
-        fb.set_pixel(cx + d, cy, 240, 60, 60)
-        fb.set_pixel(cx - d, cy, 240, 60, 60)
-        fb.set_pixel(cx, cy + d, 240, 60, 60)
-        fb.set_pixel(cx, cy - d, 240, 60, 60)
+    draw_text_5x7(72, 172, "HEALTH", 180, 180, 180, mut fb)
+    draw_num_5x7(76, 183, hud.health, 232, 64, 52, mut fb)
+
+    draw_text_5x7(142, 172, "ARMOR", 180, 180, 180, mut fb)
+    draw_num_5x7(146, 183, hud.armor, 86, 200, 120, mut fb)
+
+    draw_text_5x7(212, 172, "KEYS", 180, 180, 180, mut fb)
+    if (hud.keys_mask & 1) != 0 { draw_rect(214, 184, 9, 7, 50, 120, 240, mut fb) }
+    if (hud.keys_mask & 2) != 0 { draw_rect(226, 184, 9, 7, 240, 210, 48, mut fb) }
+    if (hud.keys_mask & 4) != 0 { draw_rect(238, 184, 9, 7, 230, 50, 50, mut fb) }
+
+    draw_text_5x7(264, 172, hud.level_name, 224, 196, 112, mut fb)
+    draw_num_5x7(264, 183, hud.kills.to_i32(), 200, 200, 200, mut fb)
+}
+
+priv fn draw_stbar_number(assets: AssetStore, value: i32, right_x: i64, y: i64, pal: Vec<Rgb>, mut fb: Framebuffer) -> () {
+    let neg = value < 0
+    let v = if neg { -value } else { value }
+    let x = right_x
+    if v == 0 {
+        if assets.find_patch("STTNUM0") is .Some(pid) {
+            let p = assets.patches[pid]
+            x = x - p.width.to_i64()
+            blit_patch_raw(p, x, y, SCREEN_H, pal, mut fb)
+        }
+        return
     }
+    let rem = v
+    for _ in 0..4 {
+        if rem <= 0 {
+            break
+        }
+        let d = (rem % 10).to_u64()
+        rem = rem / 10
+        let dname = sttnum_name(d)
+        if assets.find_patch(dname) is .Some(pid) {
+            let p = assets.patches[pid]
+            x = x - p.width.to_i64()
+            blit_patch_raw(p, x, y, SCREEN_H, pal, mut fb)
+        }
+    }
+    if neg {
+        if assets.find_patch("STTMINUS") is .Some(pid) {
+            let p = assets.patches[pid]
+            x = x - p.width.to_i64()
+            blit_patch_raw(p, x, y, SCREEN_H, pal, mut fb)
+        }
+    }
+}
+
+priv fn draw_stbar_arms_digit(assets: AssetStore, digit: str, active: bool, x: i64, y: i64, pal: Vec<Rgb>, mut fb: Framebuffer) -> () {
+    let name = if active { "STYSNUM$digit" } else { "STGNUM$digit" }
+    if assets.find_patch(name) is .Some(pid) {
+        blit_patch_raw(assets.patches[pid], x, y, SCREEN_H, pal, mut fb)
+    }
+}
+
+priv fn sttnum_name(d: u64) -> str {
+    if d == 0 { return "STTNUM0" }
+    if d == 1 { return "STTNUM1" }
+    if d == 2 { return "STTNUM2" }
+    if d == 3 { return "STTNUM3" }
+    if d == 4 { return "STTNUM4" }
+    if d == 5 { return "STTNUM5" }
+    if d == 6 { return "STTNUM6" }
+    if d == 7 { return "STTNUM7" }
+    if d == 8 { return "STTNUM8" }
+    "STTNUM9"
+}
+
+priv fn pick_face_patch_name(health: i32, pain_timer: u8) -> str {
+    if health <= 0 {
+        return "STFDEAD0"
+    }
+    if pain_timer > 0 {
+        if health >= 80 { return "STFTR00" }
+        if health >= 60 { return "STFTR10" }
+        if health >= 40 { return "STFTR20" }
+        if health >= 20 { return "STFTR30" }
+        return "STFTR40"
+    }
+    if health >= 80 { return "STFST00" }
+    if health >= 60 { return "STFST10" }
+    if health >= 40 { return "STFST20" }
+    if health >= 20 { return "STFST30" }
+    "STFST40"
+}
+
+priv fn blit_patch_clipped(
+    patch: Patch,
+    dst_x: i64,
+    dst_y: i64,
+    max_y: u64,
+    cm_row: u64,
+    assets: AssetStore,
+    has_colormap: bool,
+    pal: Vec<Rgb>,
+    mut fb: Framebuffer
+) -> () {
+    let pw = patch.width.to_u64()
+    let ph = patch.height.to_u64()
+    if pw == 0 || ph == 0 || patch.pixels.len() < pw * ph || patch.opaque.len() < pw * ph {
+        return
+    }
+    let cm_base = cm_row << 8
+    for px in 0..pw {
+        let sx = dst_x + px.to_i64()
+        if sx < 0 || sx >= SCREEN_W.to_i64() {
+            continue
+        }
+        let sx_u = sx.to_u64()
+        let col_base = px * ph
+        for py in 0..ph {
+            let sy = dst_y + py.to_i64()
+            if sy < 0 || sy >= max_y.to_i64() {
+                continue
+            }
+            let pidx = col_base + py
+            if patch.opaque[pidx] != 0 {
+                let raw = patch.pixels[pidx].to_u64()
+                let lit = if has_colormap { assets.colormaps[cm_base + raw].to_u64() } else { raw }
+                let rgb = pal[lit]
+                let p = (sy.to_u64() * SCREEN_W + sx_u) * 4
+                fb.rgba[p] = rgb.r
+                fb.rgba[p + 1] = rgb.g
+                fb.rgba[p + 2] = rgb.b
+                fb.rgba[p + 3] = 255
+            }
+        }
+    }
+}
+
+priv fn blit_patch_raw(
+    patch: Patch,
+    dst_x: i64,
+    dst_y: i64,
+    max_y: u64,
+    pal: Vec<Rgb>,
+    mut fb: Framebuffer
+) -> () {
+    let pw = patch.width.to_u64()
+    let ph = patch.height.to_u64()
+    if pw == 0 || ph == 0 || patch.pixels.len() < pw * ph || patch.opaque.len() < pw * ph {
+        return
+    }
+    for px in 0..pw {
+        let sx = dst_x + px.to_i64()
+        if sx < 0 || sx >= SCREEN_W.to_i64() {
+            continue
+        }
+        let sx_u = sx.to_u64()
+        let col_base = px * ph
+        for py in 0..ph {
+            let sy = dst_y + py.to_i64()
+            if sy < 0 || sy >= max_y.to_i64() {
+                continue
+            }
+            let pidx = col_base + py
+            if patch.opaque[pidx] != 0 {
+                let raw = patch.pixels[pidx].to_u64()
+                let rgb = pal[raw]
+                let p = (sy.to_u64() * SCREEN_W + sx_u) * 4
+                fb.rgba[p] = rgb.r
+                fb.rgba[p + 1] = rgb.g
+                fb.rgba[p + 2] = rgb.b
+                fb.rgba[p + 3] = 255
+            }
+        }
+    }
+}
+
+priv fn compute_colormap_row(light_level: i64, dist: f64) -> u64 {
+    if light_level >= 255 {
+        return 0
+    }
+    let clamped = clamp_i64(light_level, 0, 255)
+    let base = (255 - clamped) * 26 / 255
+    let dist_add = min_i64((dist * 0.012).to_i64() - 2, 18)
+    clamp_i64(base + dist_add, 0, 31).to_u64()
+}
+
+priv fn get_sec_floor(map: MapData, heights: SectorHeights, sec_idx: u64) -> f64 {
+    if sec_idx < heights.floors.len() {
+        return heights.floors[sec_idx]
+    }
+    if sec_idx < map.sectors.len() {
+        return map.sectors[sec_idx].floor_height.to_f64()
+    }
+    0.0
+}
+
+priv fn get_sec_ceil(map: MapData, heights: SectorHeights, sec_idx: u64) -> f64 {
+    if sec_idx < heights.ceils.len() {
+        return heights.ceils[sec_idx]
+    }
+    if sec_idx < map.sectors.len() {
+        return map.sectors[sec_idx].ceiling_height.to_f64()
+    }
+    128.0
+}
+
+priv fn texture_height_f64(assets: AssetStore, tex_id: i32) -> f64 {
+    if tex_id >= 0 && tex_id.to_u64() < assets.textures.len() {
+        let h = assets.textures[tex_id.to_u64()].height.to_f64()
+        if h > 0.0 { return h }
+    }
+    128.0
+}
+
+priv fn draw_rect(x: u64, y: u64, w: u64, h: u64, r: u8, g: u8, b: u8, mut fb: Framebuffer) -> () {
+    for dy in 0..h {
+        for dx in 0..w {
+            fb.set_pixel(x + dx, y + dy, r, g, b)
+        }
+    }
+}
+
+priv fn draw_num_5x7(x: u64, y: u64, val: i32, r: u8, g: u8, b: u8, mut fb: Framebuffer) -> () {
+    let s = "$val"
+    draw_text_5x7(x, y, s, r, g, b, mut fb)
+}
+
+priv fn draw_text_5x7(x: u64, y: u64, text: str, r: u8, g: u8, b: u8, mut fb: Framebuffer) -> () {
+    let cx = x
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        draw_glyph_3x5(cx, y, ch, r, g, b, mut fb)
+        cx = cx + 5
+    }
+}
+
+priv fn draw_glyph_3x5(x: u64, y: u64, ch: u8, r: u8, g: u8, b: u8, mut fb: Framebuffer) -> () {
+    // Compact 3x5 bitmask (15 bits, row-major MSB first)
+    let bits: u32 = glyph_bits(ch)
+    for row in 0..5 {
+        for col in 0..3 {
+            let shift = 14 - (row * 3 + col)
+            if ((bits >> shift.to_u32()) & 1) != 0 {
+                fb.set_pixel(x + col, y + row, r, g, b)
+            }
+        }
+    }
+}
+
+priv fn glyph_bits(ch: u8) -> u32 {
+    if ch == '0' { return 31599 }
+    if ch == '1' { return 9362 }
+    if ch == '2' { return 29671 }
+    if ch == '3' { return 29647 }
+    if ch == '4' { return 23497 }
+    if ch == '5' { return 31183 }
+    if ch == '6' { return 31215 }
+    if ch == '7' { return 29257 }
+    if ch == '8' { return 31727 }
+    if ch == '9' { return 31695 }
+    if ch == '-' { return 448 }
+    if ch == 'A' { return 11245 }
+    if ch == 'B' { return 27566 }
+    if ch == 'C' { return 14627 }
+    if ch == 'D' { return 27502 }
+    if ch == 'E' { return 31207 }
+    if ch == 'F' { return 31204 }
+    if ch == 'G' { return 14699 }
+    if ch == 'H' { return 23533 }
+    if ch == 'I' { return 29847 }
+    if ch == 'K' { return 23277 }
+    if ch == 'L' { return 18727 }
+    if ch == 'M' { return 24429 }
+    if ch == 'N' { return 24445 }
+    if ch == 'O' { return 31599 }
+    if ch == 'P' { return 27556 }
+    if ch == 'R' { return 27565 }
+    if ch == 'S' { return 31183 }
+    if ch == 'T' { return 29842 }
+    if ch == 'U' { return 23407 }
+    if ch == 'V' { return 23402 }
+    if ch == 'W' { return 23549 }
+    if ch == 'X' { return 23213 }
+    if ch == 'Y' { return 23186 }
+    0
 }
 
 priv fn hash_str(s: str) -> u64 {
@@ -177,9 +1962,9 @@ priv fn hash_str(s: str) -> u64 {
 
 priv fn wall_color_from_hash(h: u64) -> (u8, u8, u8) {
     let bucket = h % 5
-    if bucket == 0 { return (178, 138, 104) } // STARTAN tan
-    if bucket == 1 { return (170, 48, 48) }   // REDWALL crimson
-    if bucket == 2 { return (92, 122, 148) }  // COMPTALL steel blue
-    if bucket == 3 { return (132, 132, 124) } // STONE gray
-    (150, 96, 68)                             // BRICK rust
+    if bucket == 0 { return (178, 138, 104) }
+    if bucket == 1 { return (170, 48, 48) }
+    if bucket == 2 { return (92, 122, 148) }
+    if bucket == 3 { return (132, 132, 124) }
+    (150, 96, 68)
 }
