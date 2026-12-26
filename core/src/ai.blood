@@ -355,36 +355,44 @@ pub fn try_pickup_item(mut player: Player, mut game: GameState, idx: u64) -> boo
             picked = true
         }
     } else if k == MT_CLIP {
-        if player.bullets < 200 {
+        let max_b = player_max_bullets(player)
+        if player.bullets < max_b {
             let amt = if m.dropped { 5 } else { 10 }
-            player.bullets = if player.bullets + amt > 200 { 200 } else { player.bullets + amt }
+            player.bullets = if player.bullets + amt > max_b { max_b } else { player.bullets + amt }
             picked = true
         }
     } else if k == MT_AMMO_BOX {
-        if player.bullets < 200 {
-            player.bullets = if player.bullets + 50 > 200 { 200 } else { player.bullets + 50 }
+        let max_b = player_max_bullets(player)
+        if player.bullets < max_b {
+            player.bullets = if player.bullets + 50 > max_b { max_b } else { player.bullets + 50 }
             picked = true
         }
     } else if k == MT_SHELLS {
-        if player.shells < 50 {
-            player.shells = if player.shells + 4 > 50 { 50 } else { player.shells + 4 }
+        let max_s = player_max_shells(player)
+        if player.shells < max_s {
+            player.shells = if player.shells + 4 > max_s { max_s } else { player.shells + 4 }
             picked = true
         }
     } else if k == MT_SHELL_BOX {
-        if player.shells < 50 {
-            player.shells = if player.shells + 20 > 50 { 50 } else { player.shells + 20 }
+        let max_s = player_max_shells(player)
+        if player.shells < max_s {
+            player.shells = if player.shells + 20 > max_s { max_s } else { player.shells + 20 }
             picked = true
         }
     } else if k == MT_BACKPACK {
-        player.bullets = if player.bullets + 10 > 200 { 200 } else { player.bullets + 10 }
-        player.shells = if player.shells + 4 > 50 { 50 } else { player.shells + 4 }
+        player.has_backpack = true
+        let max_b = player_max_bullets(player)
+        let max_s = player_max_shells(player)
+        player.bullets = if player.bullets + 10 > max_b { max_b } else { player.bullets + 10 }
+        player.shells = if player.shells + 4 > max_s { max_s } else { player.shells + 4 }
         picked = true
     } else if k == MT_SHOTGUN {
         let had = (player.weapons_owned & (1 << 3)) != 0
         let amt = if m.dropped { 4 } else { 8 }
-        if !had || player.shells < 50 {
+        let max_s = player_max_shells(player)
+        if !had || player.shells < max_s {
             player.weapons_owned = player.weapons_owned | (1 << 3)
-            player.shells = if player.shells + amt > 50 { 50 } else { player.shells + amt }
+            player.shells = if player.shells + amt > max_s { max_s } else { player.shells + amt }
             if !had {
                 game.weapon.pending = WEAPON_SHOTGUN
             }
@@ -392,9 +400,10 @@ pub fn try_pickup_item(mut player: Player, mut game: GameState, idx: u64) -> boo
         }
     } else if k == MT_CHAINGUN {
         let had = (player.weapons_owned & (1 << 4)) != 0
-        if !had || player.bullets < 200 {
+        let max_b = player_max_bullets(player)
+        if !had || player.bullets < max_b {
             player.weapons_owned = player.weapons_owned | (1 << 4)
-            player.bullets = if player.bullets + 20 > 200 { 200 } else { player.bullets + 20 }
+            player.bullets = if player.bullets + 20 > max_b { max_b } else { player.bullets + 20 }
             if !had {
                 game.weapon.pending = WEAPON_CHAINGUN
             }
@@ -711,11 +720,14 @@ priv fn execute_monster_attack(map: MapData, mut player: Player, mut game: GameS
 }
 
 priv fn monster_hitscan_player(map: MapData, mut player: Player, mut game: GameState, m: Mobj, angle: f64, dmg: i32) -> () {
-    let wall_dist = hitscan_wall_dist_with_heights(map, game.heights, m.x, m.y, m.z + 32.0, angle, 1500.0)
-    let rdx = det_cos(angle)
-    let rdy = det_sin(angle)
     let px = player.x - m.x
     let py = player.y - m.y
+    let dist = det_sqrt(px * px + py * py)
+    let oz = m.z + 32.0
+    let slope = if dist > 1.0 { clamp_f64((player.z + 28.0 - oz) / dist, -0.75, 0.75) } else { 0.0 }
+    let wall_dist = sloped_hitscan_wall_dist(map, game.heights, m.x, m.y, oz, angle, slope, 1500.0)
+    let rdx = det_cos(angle)
+    let rdy = det_sin(angle)
     let proj = px * rdx + py * rdy
     if proj <= 0.0 || proj >= wall_dist {
         return

@@ -39,11 +39,15 @@ pub struct SpriteRef {
 }
 
 /// Pre-resolved wall texture indices for one `Sidedef` (`-1` = none/missing).
+/// `sw_*` holds the toggled `SW1* <-> SW2*` partner texture ID (or equals normal ID if not a switch).
 @derive(Copy)
 pub struct SidedefTexIds {
     upper: i32
     lower: i32
     middle: i32
+    sw_upper: i32 = -1
+    sw_lower: i32 = -1
+    sw_middle: i32 = -1
 }
 
 /// Pre-resolved floor/ceiling flat indices for one `Sector` (`-1` = missing).
@@ -78,6 +82,12 @@ pub struct AssetStore {
     patches: Vec<Patch>
     patch_index: Map<str, u64>
     sky_tex: Option<u64>
+    flat_anim_group: Vec<i16> = []
+    flat_anim_pos: Vec<u8> = []
+    flat_anim_seqs: Vec<Vec<i32>> = []
+    tex_anim_group: Vec<i16> = []
+    tex_anim_pos: Vec<u8> = []
+    tex_anim_seqs: Vec<Vec<i32>> = []
 }
 
 pub fn Patch.pixel(p: Patch, x: u64, y: u64) -> u8 {
@@ -197,6 +207,10 @@ pub fn AssetStore.from_wad(w: WadFile) -> AssetStore {
     // 7. Resolve default sky texture (SKY1 -> SKY2 -> SKY3 -> SKY4)
     let sky_tex = resolve_default_sky(tex_index)
 
+    // 8. Precompute O(1) flat & wall texture animation tables (classic DOOM 8-tic cycles)
+    let (flat_anim_group, flat_anim_pos, flat_anim_seqs) = build_flat_anims(flats.len(), flat_index)
+    let (tex_anim_group, tex_anim_pos, tex_anim_seqs) = build_tex_anims(textures.len(), tex_index)
+
     AssetStore {
         palette
         palettes
@@ -212,6 +226,12 @@ pub fn AssetStore.from_wad(w: WadFile) -> AssetStore {
         patches
         patch_index
         sky_tex
+        flat_anim_group
+        flat_anim_pos
+        flat_anim_seqs
+        tex_anim_group
+        tex_anim_pos
+        tex_anim_seqs
     }
 }
 
@@ -276,6 +296,95 @@ pub fn AssetStore.find_patch(assets: AssetStore, name: str) -> Option<u64> {
         return .Some(id)
     }
     assets.patch_index.lookup(to_upper_ascii(name))
+}
+
+/// Maps classic DOOM switch texture names between `"SW1..."` and `"SW2..."` (case-insensitive).
+/// Returns `.None` if `name` is not a valid `SW1*` or `SW2*` switch texture name.
+pub fn find_switch_partner(name: str) -> Option<str> {
+    if name.len() < 4 {
+        return .None
+    }
+    let upper = to_upper_ascii(name)
+    if upper.byte(0) != 'S' || upper.byte(1) != 'W' {
+        return .None
+    }
+    let digit = upper.byte(2)
+    let target_digit: u8 = if digit == '1' {
+        '2'
+    } else if digit == '2' {
+        '1'
+    } else {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(upper.len())
+    out.push_byte('S')
+    out.push_byte('W')
+    out.push_byte(target_digit)
+    for i in 3..upper.len() {
+        out.push_byte(upper.byte(i))
+    }
+    let s = out.to_str() ?? ""
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// Resolves the `SW1* <-> SW2*` partner texture ID in `assets` if present.
+pub fn AssetStore.find_switch_partner_id(assets: AssetStore, name: str) -> Option<u64> {
+    let .Some(partner) = find_switch_partner(name) else {
+        return .None
+    }
+    assets.find_texture(partner)
+}
+
+/// O(1) animated flat lookup for classic DOOM 8-tic flat cycles (`anim_step = tick >> 3`).
+pub fn AssetStore.animated_flat_id(assets: AssetStore, flat_id: i32, anim_step: u64) -> i32 {
+    if flat_id < 0 || anim_step == 0 {
+        return flat_id
+    }
+    let idx = flat_id.to_u64()
+    if idx >= assets.flat_anim_group.len() {
+        return flat_id
+    }
+    let g = assets.flat_anim_group[idx]
+    if g < 0 {
+        return flat_id
+    }
+    let gu = g.to_u64()
+    if gu >= assets.flat_anim_seqs.len() {
+        return flat_id
+    }
+    let seq = assets.flat_anim_seqs[gu]
+    let n = seq.len()
+    if n == 0 {
+        return flat_id
+    }
+    let pos = assets.flat_anim_pos[idx].to_u64()
+    seq[(pos + anim_step) % n]
+}
+
+/// O(1) animated wall texture lookup for classic DOOM 8-tic wall cycles (`anim_step = tick >> 3`).
+pub fn AssetStore.animated_tex_id(assets: AssetStore, tex_id: i32, anim_step: u64) -> i32 {
+    if tex_id < 0 || anim_step == 0 {
+        return tex_id
+    }
+    let idx = tex_id.to_u64()
+    if idx >= assets.tex_anim_group.len() {
+        return tex_id
+    }
+    let g = assets.tex_anim_group[idx]
+    if g < 0 {
+        return tex_id
+    }
+    let gu = g.to_u64()
+    if gu >= assets.tex_anim_seqs.len() {
+        return tex_id
+    }
+    let seq = assets.tex_anim_seqs[gu]
+    let n = seq.len()
+    if n == 0 {
+        return tex_id
+    }
+    let pos = assets.tex_anim_pos[idx].to_u64()
+    seq[(pos + anim_step) % n]
 }
 
 pub fn AssetStore.sky_tex_for_map(assets: AssetStore, map_name: str) -> Option<u64> {
@@ -351,7 +460,19 @@ pub fn AssetStore.resolve_map(assets: AssetStore, map: MapData) -> MapAssets {
             .Some(id) => id.to_i32()
             .None => -1
         }
-        sidedef_tex.push(SidedefTexIds { upper, lower, middle })
+        let sw_upper = match assets.find_switch_partner_id(sd.upper_tex) {
+            .Some(id) => id.to_i32()
+            .None => upper
+        }
+        let sw_lower = match assets.find_switch_partner_id(sd.lower_tex) {
+            .Some(id) => id.to_i32()
+            .None => lower
+        }
+        let sw_middle = match assets.find_switch_partner_id(sd.middle_tex) {
+            .Some(id) => id.to_i32()
+            .None => middle
+        }
+        sidedef_tex.push(SidedefTexIds { upper, lower, middle, sw_upper, sw_lower, sw_middle })
     }
 
     let sector_flats: Vec<SectorFlatIds> = Vec.with_capacity<SectorFlatIds>(map.sectors.len())
@@ -768,4 +889,67 @@ priv fn resolve_default_sky(tex_index: Map<str, u64>) -> Option<u64> {
     if tex_index.lookup("SKY3") is .Some(id) { return .Some(id) }
     if tex_index.lookup("SKY4") is .Some(id) { return .Some(id) }
     .None
+}
+
+priv fn register_anim_seq(
+    names: Vec<str>,
+    index: Map<str, u64>,
+    mut groups: Vec<i16>,
+    mut positions: Vec<u8>,
+    mut seqs: Vec<Vec<i32>>
+) -> () {
+    let ids: Vec<i32> = []
+    for name in names {
+        if index.lookup(name) is .Some(id) {
+            if id < groups.len() {
+                ids.push(id.to_i32())
+            }
+        }
+    }
+    if ids.len() < 2 {
+        return
+    }
+    let g_idx = seqs.len().to_i16()
+    for i in 0..ids.len() {
+        let id = ids[i].to_u64()
+        groups[id] = g_idx
+        positions[id] = i.to_u8()
+    }
+    seqs.push(move ids)
+}
+
+priv fn build_flat_anims(count: u64, flat_index: Map<str, u64>) -> (Vec<i16>, Vec<u8>, Vec<Vec<i32>>) {
+    let groups = Vec.filled<i16>(count, -1)
+    let positions = Vec.filled<u8>(count, 0)
+    let seqs: Vec<Vec<i32>> = []
+    register_anim_seq(["NUKAGE1", "NUKAGE2", "NUKAGE3"], flat_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["FWATER1", "FWATER2", "FWATER3", "FWATER4"], flat_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["LAVA1", "LAVA2", "LAVA3", "LAVA4"], flat_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["BLOOD1", "BLOOD2", "BLOOD3"], flat_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["SWATER1", "SWATER2", "SWATER3", "SWATER4"], flat_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["SLIME01", "SLIME02", "SLIME03", "SLIME04"], flat_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["SLIME05", "SLIME06", "SLIME07", "SLIME08"], flat_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["SLIME09", "SLIME10", "SLIME11", "SLIME12"], flat_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["RROCK05", "RROCK06", "RROCK07", "RROCK08"], flat_index, mut groups, mut positions, mut seqs)
+    (groups, positions, seqs)
+}
+
+priv fn build_tex_anims(count: u64, tex_index: Map<str, u64>) -> (Vec<i16>, Vec<u8>, Vec<Vec<i32>>) {
+    let groups = Vec.filled<i16>(count, -1)
+    let positions = Vec.filled<u8>(count, 0)
+    let seqs: Vec<Vec<i32>> = []
+    register_anim_seq(["SLADRIP1", "SLADRIP2", "SLADRIP3"], tex_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["BFALL1", "BFALL2", "BFALL3", "BFALL4"], tex_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["SFALL1", "SFALL2", "SFALL3", "SFALL4"], tex_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["BLODGR1", "BLODGR2", "BLODGR3", "BLODGR4"], tex_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["BLODRIP1", "BLODRIP2", "BLODRIP3", "BLODRIP4"], tex_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["FIREBLU1", "FIREBLU2"], tex_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["FIRELAV3", "FIRELAVA"], tex_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["FIREMAG1", "FIREMAG2", "FIREMAG3"], tex_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["FIREWALA", "FIREWALB", "FIREWALL"], tex_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["GSTFONT1", "GSTFONT2", "GSTFONT3"], tex_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["ROCKRED1", "ROCKRED2", "ROCKRED3"], tex_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["WFALL1", "WFALL2", "WFALL3", "WFALL4"], tex_index, mut groups, mut positions, mut seqs)
+    register_anim_seq(["DBRAIN1", "DBRAIN2", "DBRAIN3", "DBRAIN4"], tex_index, mut groups, mut positions, mut seqs)
+    (groups, positions, seqs)
 }

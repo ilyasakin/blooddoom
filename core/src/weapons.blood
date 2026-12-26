@@ -133,8 +133,9 @@ priv fn fire_current_weapon(map: MapData, mut player: Player, mut game: GameStat
         game.weapon.flash_timer = 0
         game.weapon.anim_frame = 1
         game.sound_events = game.sound_events | SFX_PUNCH
+        let slope = compute_bullet_slope(map, game, player, 64.0)
         let dmg = 2 * game.rng.next_range(1, 10)
-        fire_hitscan_ray(map, mut player, mut game, player.angle, 64.0, dmg)
+        fire_hitscan_ray(map, mut player, mut game, player.angle, slope, 64.0, dmg)
         return
     }
     if w == WEAPON_PISTOL {
@@ -146,9 +147,10 @@ priv fn fire_current_weapon(map: MapData, mut player: Player, mut game: GameStat
         game.weapon.flash_timer = 3
         game.weapon.anim_frame = 1
         game.sound_events = game.sound_events | SFX_PISTOL
+        let slope = compute_bullet_slope(map, game, player, 2048.0)
         let spread = game.rng.next_signed().to_f64() * 0.00009
         let dmg = 5 * game.rng.next_range(1, 3)
-        fire_hitscan_ray(map, mut player, mut game, player.angle + spread, 2048.0, dmg)
+        fire_hitscan_ray(map, mut player, mut game, player.angle + spread, slope, 2048.0, dmg)
         alert_monsters(map, player, mut game, 750.0)
         return
     }
@@ -161,11 +163,12 @@ priv fn fire_current_weapon(map: MapData, mut player: Player, mut game: GameStat
         game.weapon.flash_timer = 4
         game.weapon.anim_frame = 1
         game.sound_events = game.sound_events | SFX_SHOTGUN
+        let slope = compute_bullet_slope(map, game, player, 2048.0)
         // 7 deterministic pellets across classic DOOM shotgun cone
         for _ in 0..7 {
             let spread = game.rng.next_signed().to_f64() * 0.00035
             let dmg = 5 * game.rng.next_range(1, 3)
-            fire_hitscan_ray(map, mut player, mut game, player.angle + spread, 2048.0, dmg)
+            fire_hitscan_ray(map, mut player, mut game, player.angle + spread, slope, 2048.0, dmg)
         }
         alert_monsters(map, player, mut game, 900.0)
         return
@@ -179,15 +182,181 @@ priv fn fire_current_weapon(map: MapData, mut player: Player, mut game: GameStat
     game.weapon.flash_timer = 2
     game.weapon.anim_frame = 1
     game.sound_events = game.sound_events | SFX_PISTOL
+    let slope = compute_bullet_slope(map, game, player, 2048.0)
     let spread = game.rng.next_signed().to_f64() * 0.00018
     let dmg = 5 * game.rng.next_range(1, 3)
-    fire_hitscan_ray(map, mut player, mut game, player.angle + spread, 2048.0, dmg)
+    fire_hitscan_ray(map, mut player, mut game, player.angle + spread, slope, 2048.0, dmg)
     alert_monsters(map, player, mut game, 800.0)
 }
 
-priv fn fire_hitscan_ray(map: MapData, mut player: Player, mut game: GameState, angle: f64, max_dist: f64, dmg: i32) -> () {
+/// Casts a 3D sloped hitscan ray from `(ox, oy, oz)` along `angle` with vertical `slope` (dz/dist),
+/// returning distance to the first blocking 1-sided wall, closed door, or lower/upper ledge step.
+pub fn sloped_hitscan_wall_dist(
+    map: MapData,
+    heights: SectorHeights,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    angle: f64,
+    slope: f64,
+    max_dist: f64
+) -> f64 {
+    let rdx = det_cos(angle)
+    let rdy = det_sin(angle)
+    let best = max_dist
+
+    for ld in map.linedefs {
+        let v1_idx = ld.v1.to_u64()
+        let v2_idx = ld.v2.to_u64()
+        if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
+            continue
+        }
+        let lx1 = map.vertices[v1_idx].x.to_f64()
+        let ly1 = map.vertices[v1_idx].y.to_f64()
+        let lx2 = map.vertices[v2_idx].x.to_f64()
+        let ly2 = map.vertices[v2_idx].y.to_f64()
+
+        let sx = lx2 - lx1
+        let sy = ly2 - ly1
+        let denom = rdx * sy - rdy * sx
+        if abs_f64(denom) < 0.000001 {
+            continue
+        }
+        let qpx = lx1 - ox
+        let qpy = ly1 - oy
+        let t = (qpx * sy - qpy * sx) / denom
+        let u = (qpx * rdy - qpy * rdx) / denom
+        if t <= 0.01 || t >= best || u < 0.0 || u > 1.0 {
+            continue
+        }
+
+        let is_two_sided = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
+        if !is_two_sided {
+            best = t
+            continue
+        }
+        if ld.right_sidedef == 65535 || ld.right_sidedef.to_u64() >= map.sidedefs.len() {
+            best = t
+            continue
+        }
+        let f_sec = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_u64()
+        let b_sec = map.sidedefs[ld.left_sidedef.to_u64()].sector.to_u64()
+        if f_sec >= heights.floors.len() || b_sec >= heights.floors.len() {
+            continue
+        }
+        let f_fl = heights.floors[f_sec]
+        let f_cl = heights.ceils[f_sec]
+        let b_fl = heights.floors[b_sec]
+        let b_cl = heights.ceils[b_sec]
+        let open_top = min_f64(f_cl, b_cl)
+        let open_bot = max_f64(f_fl, b_fl)
+        if open_top <= open_bot {
+            best = t
+            continue
+        }
+        let ray_z = oz + slope * t
+        if ray_z < open_bot || ray_z > open_top {
+            best = t
+        }
+    }
+    best
+}
+
+/// Classic DOOM `P_AimLineAttack`: finds the vertical slope to the nearest unobstructed
+/// shootable mobj along `angle` (including monsters on higher/lower ledges).
+priv fn try_aim_ray(
+    map: MapData,
+    game: GameState,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    angle: f64,
+    max_dist: f64
+) -> (bool, f64) {
+    let rdx = det_cos(angle)
+    let rdy = det_sin(angle)
+    let best_dist = max_dist
+    let best_slope = 0.0
+    let found = false
+
+    for m in game.mobjs {
+        if !m.active || !m.shootable || m.hp <= 0 {
+            continue
+        }
+        let mx = m.x - ox
+        let my = m.y - oy
+        let proj = mx * rdx + my * rdy
+        if proj <= 1.0 || proj >= best_dist {
+            continue
+        }
+        let perp_x = mx - rdx * proj
+        let perp_y = my - rdy * proj
+        let hit_r = m.radius + 4.0
+        if perp_x * perp_x + perp_y * perp_y > hit_r * hit_r {
+            continue
+        }
+
+        // Test torso center first, then upper torso (ledge/window peek) and lower torso (overhang)
+        let s_mid = (m.z + m.height * 0.5 - oz) / proj
+        let clear_dist = if proj > m.radius + 2.0 { proj - m.radius } else { 0.5 }
+        if abs_f64(s_mid) <= 0.75 {
+            if sloped_hitscan_wall_dist(map, game.heights, ox, oy, oz, angle, s_mid, proj + 1.0) >= clear_dist {
+                best_dist = proj
+                best_slope = s_mid
+                found = true
+                continue
+            }
+        }
+        let s_hi = (m.z + m.height * 0.80 - oz) / proj
+        if abs_f64(s_hi) <= 0.75 {
+            if sloped_hitscan_wall_dist(map, game.heights, ox, oy, oz, angle, s_hi, proj + 1.0) >= clear_dist {
+                best_dist = proj
+                best_slope = s_hi
+                found = true
+                continue
+            }
+        }
+        let s_lo = (m.z + m.height * 0.25 - oz) / proj
+        if abs_f64(s_lo) <= 0.75 {
+            if sloped_hitscan_wall_dist(map, game.heights, ox, oy, oz, angle, s_lo, proj + 1.0) >= clear_dist {
+                best_dist = proj
+                best_slope = s_lo
+                found = true
+            }
+        }
+    }
+    (found, best_slope)
+}
+
+/// Classic DOOM `P_BulletSlope`: tries center, +5 deg, and -5 deg to lock vertical auto-aim.
+priv fn compute_bullet_slope(map: MapData, game: GameState, player: Player, max_dist: f64) -> f64 {
+    let oz = player.z + 32.0
+    let (ok0, s0) = try_aim_ray(map, game, player.x, player.y, oz, player.angle, max_dist)
+    if ok0 {
+        return s0
+    }
+    let (ok1, s1) = try_aim_ray(map, game, player.x, player.y, oz, player.angle + 0.087, max_dist)
+    if ok1 {
+        return s1
+    }
+    let (ok2, s2) = try_aim_ray(map, game, player.x, player.y, oz, player.angle - 0.087, max_dist)
+    if ok2 {
+        return s2
+    }
+    0.0
+}
+
+priv fn fire_hitscan_ray(
+    map: MapData,
+    mut player: Player,
+    mut game: GameState,
+    angle: f64,
+    slope: f64,
+    max_dist: f64,
+    dmg: i32
+) -> () {
     let eye_z = player.z + 32.0
-    let wall_dist = hitscan_wall_dist_with_heights(map, game.heights, player.x, player.y, eye_z, angle, max_dist)
+    let wall_dist = sloped_hitscan_wall_dist(map, game.heights, player.x, player.y, eye_z, angle, slope, max_dist)
     let rdx = det_cos(angle)
     let rdy = det_sin(angle)
 
@@ -210,9 +379,9 @@ priv fn fire_hitscan_ray(map: MapData, mut player: Player, mut game: GameState, 
         let perp_y = my - rdy * proj
         let hit_r = m.radius + 4.0
         if perp_x * perp_x + perp_y * perp_y <= hit_r * hit_r {
-            // Vertical auto-aim window (classic DOOM generous vertical hitscan)
-            let dz = abs_f64((m.z + m.height * 0.5) - eye_z)
-            if dz <= proj * 0.45 + 64.0 {
+            // Check 3D sloped ray height against monster vertical span
+            let ray_z = eye_z + slope * proj
+            if ray_z >= m.z - 12.0 && ray_z <= m.z + m.height + 12.0 {
                 best_dist = proj
                 hit_idx = i.to_i64()
             }

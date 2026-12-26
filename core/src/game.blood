@@ -41,12 +41,27 @@ pub const ML_BLOCKING: u16 = 1
 pub const ML_BLOCKMONSTERS: u16 = 2
 pub const ML_TWOSIDED: u16 = 4
 
-// Classic DOOM player geometry constants
+// Classic DOOM player geometry & physics constants (1:1 35Hz DOOM tuning)
 pub const PLAYER_RADIUS: f64 = 16.0
 pub const PLAYER_HEIGHT: f64 = 56.0
 pub const PLAYER_EYE_HEIGHT: f64 = 41.0
 pub const MAX_STEP_HEIGHT: f64 = 24.0
 pub const USE_RANGE: f64 = 64.0
+pub const DOOM_FRICTION: f64 = 0.90625
+pub const DOOM_STOPSPEED: f64 = 0.0625
+pub const DOOM_MAXMOVE: f64 = 30.0
+pub const DOOM_FWD_WALK: f64 = 0.78125
+pub const DOOM_FWD_RUN: f64 = 1.5625
+pub const DOOM_SIDE_WALK: f64 = 0.75
+pub const DOOM_SIDE_RUN: f64 = 1.25
+pub const DOOM_MAXBOB: f64 = 16.0
+pub const DOOM_BUTTON_TIME: u32 = 35
+
+// Sector light thinker kinds (DOOM p_lights.c)
+pub const LIGHT_BLINK_RANDOM: u8 = 1
+pub const LIGHT_STROBE: u8 = 2
+pub const LIGHT_GLOW: u8 = 8
+pub const LIGHT_FIRE_FLICKER: u8 = 17
 
 // Door / lift thinker states
 pub const DOOR_OPENING: u8 = 0
@@ -104,12 +119,21 @@ pub struct Player {
     x: f64
     y: f64
     z: f64
+    prev_x: f64
+    prev_y: f64
+    prev_z: f64
+    prev_view_z: f64
+    prev_angle: f64
+    prev_bob_x: f64
+    prev_bob_y: f64
     vx: f64
     vy: f64
     vz: f64
     angle: f64
     bob_phase: f64
     bob_amp: f64
+    view_height: f64
+    delta_view_height: f64
     view_z: f64
     health: i32
     ammo: i32
@@ -117,6 +141,9 @@ pub struct Player {
     armor_type: u8
     bullets: i32
     shells: i32
+    rockets: i32
+    cells: i32
+    has_backpack: bool
     weapons_owned: u8
     keys_mask: u32
     pain_timer: u32
@@ -124,6 +151,41 @@ pub struct Player {
     use_cooldown: u32
     alive: bool
     death_timer: u32
+}
+
+pub fn player_max_bullets(player: Player) -> i32 {
+    if player.has_backpack { 400 } else { 200 }
+}
+
+pub fn player_max_shells(player: Player) -> i32 {
+    if player.has_backpack { 100 } else { 50 }
+}
+
+pub fn compute_weapon_bob(player: Player, ws: WeaponState) -> (f64, f64) {
+    if ws.fire_timer > 0 || ws.pending != 0 {
+        return (0.0, ws.raise_offset)
+    }
+    let bx = player.bob_amp * det_cos(player.bob_phase)
+    let by = player.bob_amp * abs_f64(det_sin(player.bob_phase)) + ws.raise_offset
+    (bx, by)
+}
+
+@derive(Copy)
+pub struct LightThinker {
+    sector: u64
+    kind: u8
+    max_light: i16
+    min_light: i16
+    count: i32
+    dark_time: i32
+    bright_time: i32
+    direction: i8
+}
+
+@derive(Copy)
+pub struct ButtonThinker {
+    sidedef: u64
+    timer: u32
 }
 
 @derive(Copy)
@@ -157,6 +219,10 @@ pub struct FloorThinker {
 
 pub struct GameState {
     heights: SectorHeights
+    sector_lights: Vec<i16>
+    lights: Vec<LightThinker>
+    switch_toggled: Vec<u8>
+    buttons: Vec<ButtonThinker>
     doors: Vec<DoorThinker>
     lifts: Vec<LiftThinker>
     floors: Vec<FloorThinker>
@@ -175,17 +241,28 @@ pub struct GameState {
 
 pub fn GameState.from_map(map: MapData) -> GameState {
     let heights = SectorHeights.from_map(map)
+    let sector_lights: Vec<i16> = Vec.with_capacity<i16>(map.sectors.len())
+    for sec in map.sectors {
+        sector_lights.push(sec.light_level)
+    }
+    let rng = DetRng.new()
+    let lights = spawn_light_thinkers(map, mut rng)
+    let switch_toggled = Vec.filled<u8>(map.sidedefs.len(), 0)
     let used_linedefs = Vec.filled<u8>(map.linedefs.len(), 0)
     let (mobjs, total_monsters) = spawn_mobjs(map, heights)
     GameState {
         heights
+        sector_lights
+        lights
+        switch_toggled
+        buttons: []
         doors: []
         lifts: []
         floors: []
         used_linedefs
         mobjs
         weapon: WeaponState.new()
-        rng: DetRng.new()
+        rng
         sound_events: 0
         prev_input: 0
         kills: 0
@@ -203,23 +280,36 @@ pub fn spawn_player(map: MapData, heights: SectorHeights) -> Player {
             let py = t.y.to_f64()
             let (fl, _) = game_floor_ceil_at(map, heights, px, py)
             let rad = wrap_angle(t.angle_deg.to_f64() * PI / 180.0)
+            let vz = fl + PLAYER_EYE_HEIGHT
             return Player {
                 x: px
                 y: py
                 z: fl
+                prev_x: px
+                prev_y: py
+                prev_z: fl
+                prev_view_z: vz
+                prev_angle: rad
+                prev_bob_x: 0.0
+                prev_bob_y: 0.0
                 vx: 0.0
                 vy: 0.0
                 vz: 0.0
                 angle: rad
                 bob_phase: 0.0
                 bob_amp: 0.0
-                view_z: fl + PLAYER_EYE_HEIGHT
+                view_height: PLAYER_EYE_HEIGHT
+                delta_view_height: 0.0
+                view_z: vz
                 health: 100
                 ammo: 50
                 armor: 0
                 armor_type: 0
                 bullets: 50
                 shells: 0
+                rockets: 0
+                cells: 0
+                has_backpack: false
                 weapons_owned: (1 << 1) | (1 << 2) // Fist + Pistol
                 keys_mask: 0
                 pain_timer: 0
@@ -231,23 +321,36 @@ pub fn spawn_player(map: MapData, heights: SectorHeights) -> Player {
         }
     }
     let (fl0, _) = game_floor_ceil_at(map, heights, 0.0, 0.0)
+    let vz0 = fl0 + PLAYER_EYE_HEIGHT
     Player {
         x: 0.0
         y: 0.0
         z: fl0
+        prev_x: 0.0
+        prev_y: 0.0
+        prev_z: fl0
+        prev_view_z: vz0
+        prev_angle: 0.0
+        prev_bob_x: 0.0
+        prev_bob_y: 0.0
         vx: 0.0
         vy: 0.0
         vz: 0.0
         angle: 0.0
         bob_phase: 0.0
         bob_amp: 0.0
-        view_z: fl0 + PLAYER_EYE_HEIGHT
+        view_height: PLAYER_EYE_HEIGHT
+        delta_view_height: 0.0
+        view_z: vz0
         health: 100
         ammo: 50
         armor: 0
         armor_type: 0
         bullets: 50
         shells: 0
+        rockets: 0
+        cells: 0
+        has_backpack: false
         weapons_owned: (1 << 1) | (1 << 2)
         keys_mask: 0
         pain_timer: 0
@@ -262,6 +365,16 @@ pub fn step_game(map: MapData, mut player: Player, mut game: GameState, input_ma
     game.sound_events = 0
     game.tick_count += 1
 
+    // Snapshot previous-tic pose for smooth sub-tic interpolation
+    let (pbx, pby) = compute_weapon_bob(player, game.weapon)
+    player.prev_x = player.x
+    player.prev_y = player.y
+    player.prev_z = player.z
+    player.prev_view_z = player.view_z
+    player.prev_angle = player.angle
+    player.prev_bob_x = pbx
+    player.prev_bob_y = pby
+
     if player.pain_timer > 0 {
         player.pain_timer -= 1
     }
@@ -272,8 +385,18 @@ pub fn step_game(map: MapData, mut player: Player, mut game: GameState, input_ma
         player.use_cooldown -= 1
     }
 
-    // Dead player: drop camera and allow respawn on USE or FIRE
+    // Dead player: coast to stop, drop camera, and allow respawn on USE or FIRE
     if !player.alive {
+        let dead_mag = det_sqrt(player.vx * player.vx + player.vy * player.vy)
+        if dead_mag > 0.001 {
+            slide_move_step(map, game, mut player, player.vx, player.vy)
+            player.vx = player.vx * DOOM_FRICTION
+            player.vy = player.vy * DOOM_FRICTION
+            if abs_f64(player.vx) < DOOM_STOPSPEED && abs_f64(player.vy) < DOOM_STOPSPEED {
+                player.vx = 0.0
+                player.vy = 0.0
+            }
+        }
         let target_vz = player.z + 8.0
         if player.view_z > target_vz {
             player.view_z = player.view_z - 2.0
@@ -291,13 +414,14 @@ pub fn step_game(map: MapData, mut player: Player, mut game: GameState, input_ma
             }
         }
         step_sector_thinkers(map, player, mut game)
+        step_light_thinkers(mut game)
         step_ai(map, mut player, mut game)
         game.prev_input = input_mask
         return
     }
 
     // Turning (keyboard + deterministic integer milliradian mouse look)
-    let turn_speed = 0.06
+    let turn_speed = if (input_mask & INPUT_RUN) != 0 { 0.085 } else { 0.06 }
     if (input_mask & INPUT_TURN_LEFT) != 0 {
         player.angle = wrap_angle(player.angle + turn_speed)
     }
@@ -308,81 +432,85 @@ pub fn step_game(map: MapData, mut player: Player, mut game: GameState, input_ma
         player.angle = wrap_angle(player.angle + turn_mrad.to_f64() * 0.001)
     }
 
-    // Horizontal movement
-    let move_speed = if (input_mask & INPUT_RUN) != 0 { 9.5 } else { 6.0 }
+    // Authentic DOOM momentum & acceleration (P_Thrust + P_XYMovement)
+    let (cur_floor, _) = player_support_floor_ceil(map, game.heights, player.x, player.y, player.z)
+    let was_on_ground = player.z <= cur_floor + 0.5
+    let running = (input_mask & INPUT_RUN) != 0
+    let fwd_accel = if running { DOOM_FWD_RUN } else { DOOM_FWD_WALK }
+    let side_accel = if running { DOOM_SIDE_RUN } else { DOOM_SIDE_WALK }
     let fwd_x = det_cos(player.angle)
     let fwd_y = det_sin(player.angle)
     let right_x = fwd_y
     let right_y = -fwd_x
 
-    let dx = 0.0
-    let dy = 0.0
+    let thrust_x = 0.0
+    let thrust_y = 0.0
+    let has_move_input = false
     if (input_mask & INPUT_FORWARD) != 0 {
-        dx = dx + fwd_x * move_speed
-        dy = dy + fwd_y * move_speed
+        thrust_x = thrust_x + fwd_x * fwd_accel
+        thrust_y = thrust_y + fwd_y * fwd_accel
+        has_move_input = true
     }
     if (input_mask & INPUT_BACK) != 0 {
-        dx = dx - fwd_x * move_speed
-        dy = dy - fwd_y * move_speed
+        thrust_x = thrust_x - fwd_x * fwd_accel
+        thrust_y = thrust_y - fwd_y * fwd_accel
+        has_move_input = true
     }
     if (input_mask & INPUT_STRAFE_LEFT) != 0 {
-        dx = dx - right_x * move_speed
-        dy = dy - right_y * move_speed
+        thrust_x = thrust_x - right_x * side_accel
+        thrust_y = thrust_y - right_y * side_accel
+        has_move_input = true
     }
     if (input_mask & INPUT_STRAFE_RIGHT) != 0 {
-        dx = dx + right_x * move_speed
-        dy = dy + right_y * move_speed
+        thrust_x = thrust_x + right_x * side_accel
+        thrust_y = thrust_y + right_y * side_accel
+        has_move_input = true
     }
 
-    // Normalize diagonal movement so forward+strafe isn't 1.41x faster
-    let move_len = det_sqrt(dx * dx + dy * dy)
-    if move_len > move_speed && move_len > 0.0001 {
-        let scale = move_speed / move_len
-        dx = dx * scale
-        dy = dy * scale
-    }
+    // Authentic DOOM allows vector addition of forward + strafe (SR40 strafe-running!)
+    let thrust_scale = if was_on_ground { 1.0 } else { 0.15 }
+    player.vx = clamp_f64(player.vx + thrust_x * thrust_scale, -DOOM_MAXMOVE, DOOM_MAXMOVE)
+    player.vy = clamp_f64(player.vy + thrust_y * thrust_scale, -DOOM_MAXMOVE, DOOM_MAXMOVE)
 
     let old_x = player.x
     let old_y = player.y
 
-    // Sub-stepped axis-independent sliding collision against walls, closed doors, steps & solid mobjs
-    let steps: u64 = if move_len > 6.5 { 2 } else { 1 }
-    let sdx = dx / steps.to_f64()
-    let sdy = dy / steps.to_f64()
-    for _ in 0..steps {
-        let nx = player.x + sdx
-        if !collides_player(map, game, nx, player.y, player.z) {
-            player.x = nx
-        }
-        let ny = player.y + sdy
-        if !collides_player(map, game, player.x, ny, player.z) {
-            player.y = ny
+    // Sub-stepped wall-tangent sliding (DOOM P_SlideMove) for effortless angled wall & stair navigation
+    let move_mag = det_sqrt(player.vx * player.vx + player.vy * player.vy)
+    if move_mag > 0.0001 {
+        let steps: u64 = if move_mag > 14.0 { 3 } else if move_mag > 7.0 { 2 } else { 1 }
+        let inv_steps = 1.0 / steps.to_f64()
+        for _ in 0..steps {
+            let sdx = player.vx * inv_steps
+            let sdy = player.vy * inv_steps
+            slide_move_step(map, game, mut player, sdx, sdy)
         }
     }
 
-    player.vx = player.x - old_x
-    player.vy = player.y - old_y
-
     // Walk-over triggers (W1/WR linedef crossings)
-    if abs_f64(player.vx) > 0.001 || abs_f64(player.vy) > 0.001 {
+    if abs_f64(player.x - old_x) > 0.001 || abs_f64(player.y - old_y) > 0.001 {
         check_walk_triggers(map, player, mut game, old_x, old_y, player.x, player.y)
     }
 
-    // Vertical physics: sector floor/ceiling lookup via BSP, step-up <= 24, gravity drop-off
-    let (floor_h, ceil_h) = game_floor_ceil_at(map, game.heights, player.x, player.y)
+    // Vertical physics: DOOM support floor/ceiling across player footprint, smooth step-up <= 24, gravity drop-off
+    let (floor_h, ceil_h) = player_support_floor_ceil(map, game.heights, player.x, player.y, player.z)
     if player.z < floor_h {
-        if floor_h - player.z <= MAX_STEP_HEIGHT {
-            player.z = floor_h
-            player.vz = 0.0
-        } else {
-            // Pushed up by rising lift/floor
-            player.z = floor_h
-            player.vz = 0.0
+        let step_dz = floor_h - player.z
+        player.z = floor_h
+        player.vz = 0.0
+        // Smooth DOOM stair step-up view height glide
+        player.view_height = player.view_height - step_dz
+        if player.view_height < PLAYER_EYE_HEIGHT * 0.5 {
+            player.view_height = PLAYER_EYE_HEIGHT * 0.5
         }
+        player.delta_view_height = (PLAYER_EYE_HEIGHT - player.view_height) * 0.125
     } else if player.z > floor_h {
         player.vz = player.vz - 1.0
         player.z = player.z + player.vz
         if player.z <= floor_h {
+            if player.vz < -8.0 {
+                player.delta_view_height = player.vz * 0.125
+            }
             player.z = floor_h
             player.vz = 0.0
         }
@@ -396,20 +524,49 @@ pub fn step_game(map: MapData, mut player: Player, mut game: GameState, input_ma
         }
     }
 
-    // View bobbing
-    let actual_speed = det_sqrt(player.vx * player.vx + player.vy * player.vy)
-    let on_ground = abs_f64(player.z - floor_h) < 1.0
-    if actual_speed > 0.5 && on_ground {
-        player.bob_phase = wrap_angle(player.bob_phase + 0.30)
-        let target_amp = clamp_f64(actual_speed * 0.45, 0.0, 4.5)
-        player.bob_amp = player.bob_amp + (target_amp - player.bob_amp) * 0.35
+    // Classic DOOM P_CalcHeight spring recovery for view_height
+    player.view_height = player.view_height + player.delta_view_height
+    if player.view_height > PLAYER_EYE_HEIGHT {
+        player.view_height = PLAYER_EYE_HEIGHT
+        player.delta_view_height = 0.0
+    }
+    if player.view_height < PLAYER_EYE_HEIGHT * 0.5 {
+        player.view_height = PLAYER_EYE_HEIGHT * 0.5
+        if player.delta_view_height <= 0.0 {
+            player.delta_view_height = 0.001
+        }
+    }
+    if player.delta_view_height != 0.0 {
+        player.delta_view_height = player.delta_view_height + 0.25
+        if player.delta_view_height == 0.0 {
+            player.delta_view_height = 0.001
+        }
+    }
+
+    // Ground friction (DOOM FRICTION = 0.90625 per tic on floor)
+    let on_ground = player.z <= floor_h + 0.5
+    if on_ground {
+        if !has_move_input && abs_f64(player.vx) < DOOM_STOPSPEED && abs_f64(player.vy) < DOOM_STOPSPEED {
+            player.vx = 0.0
+            player.vy = 0.0
+        } else {
+            player.vx = player.vx * DOOM_FRICTION
+            player.vy = player.vy * DOOM_FRICTION
+        }
+    }
+
+    // Classic DOOM view bobbing & figure-8 weapon bobbing (20-tic cycle, MAXBOB = 16)
+    if on_ground {
+        player.bob_amp = clamp_f64((player.vx * player.vx + player.vy * player.vy) * 0.25, 0.0, DOOM_MAXBOB)
     } else {
-        player.bob_amp = player.bob_amp * 0.72
+        player.bob_amp = player.bob_amp * 0.75
         if player.bob_amp < 0.05 {
             player.bob_amp = 0.0
         }
     }
-    player.view_z = player.z + PLAYER_EYE_HEIGHT + det_sin(player.bob_phase) * player.bob_amp
+    player.bob_phase = wrap_angle(game.tick_count.to_f64() * (TAU / 20.0))
+    let cam_bob = (player.bob_amp * 0.5) * det_sin(player.bob_phase)
+    player.view_z = player.z + player.view_height + cam_bob
     if player.view_z > ceil_h - 4.0 {
         player.view_z = ceil_h - 4.0
     }
@@ -452,8 +609,9 @@ pub fn step_game(map: MapData, mut player: Player, mut game: GameState, input_ma
     // Weapons
     step_weapons(map, mut player, mut game, input_mask)
 
-    // Dynamic doors, lifts, and moving floors
+    // Dynamic doors, lifts, moving floors, buttons, and blinking/glowing sector lights
     step_sector_thinkers(map, player, mut game)
+    step_light_thinkers(mut game)
 
     // Monsters & projectiles
     step_ai(map, mut player, mut game)
@@ -461,6 +619,147 @@ pub fn step_game(map: MapData, mut player: Player, mut game: GameState, input_ma
     // Sync legacy `player.ammo` with current weapon ammo
     player.ammo = weapon_ammo(player, game.weapon.current)
     game.prev_input = input_mask
+}
+
+priv fn slide_move_step(map: MapData, game: GameState, mut player: Player, sdx: f64, sdy: f64) -> () {
+    let tx_full = player.x + sdx
+    let ty_full = player.y + sdy
+    if !collides_player(map, game, tx_full, ty_full, player.z) {
+        player.x = tx_full
+        player.y = ty_full
+        return
+    }
+
+    // Try authentic DOOM wall-tangent projection slide (handles 45-deg & arbitrary angled walls)
+    if find_blocking_wall_tangent(map, game.heights, tx_full, ty_full, player.z) is .Some((ux, uy)) {
+        let dot = sdx * ux + sdy * uy
+        let sx = ux * dot
+        let sy = uy * dot
+        if abs_f64(sx) > 0.0001 || abs_f64(sy) > 0.0001 {
+            if !collides_player(map, game, player.x + sx, player.y + sy, player.z) {
+                player.x = player.x + sx
+                player.y = player.y + sy
+                let vdot = player.vx * ux + player.vy * uy
+                player.vx = ux * vdot
+                player.vy = uy * vdot
+                return
+            }
+        }
+    }
+
+    // Fallback: axis-independent sliding (handles corners and solid mobjs cleanly)
+    let moved_x = false
+    if abs_f64(sdx) > 0.00001 && !collides_player(map, game, player.x + sdx, player.y, player.z) {
+        player.x = player.x + sdx
+        moved_x = true
+    } else if abs_f64(sdx) > 0.00001 {
+        player.vx = 0.0
+    }
+    if abs_f64(sdy) > 0.00001 && !collides_player(map, game, player.x, player.y + sdy, player.z) {
+        player.y = player.y + sdy
+    } else if abs_f64(sdy) > 0.00001 {
+        player.vy = 0.0
+    }
+    let _ = moved_x
+}
+
+priv fn find_blocking_wall_tangent(map: MapData, heights: SectorHeights, x: f64, y: f64, z: f64) -> Option<(f64, f64)> {
+    let r2 = PLAYER_RADIUS * PLAYER_RADIUS
+    let best_d2 = r2
+    let best_ux = 0.0
+    let best_uy = 0.0
+    let found = false
+
+    for ld in map.linedefs {
+        let v1_idx = ld.v1.to_u64()
+        let v2_idx = ld.v2.to_u64()
+        if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
+            continue
+        }
+        let x1 = map.vertices[v1_idx].x.to_f64()
+        let y1 = map.vertices[v1_idx].y.to_f64()
+        let x2 = map.vertices[v2_idx].x.to_f64()
+        let y2 = map.vertices[v2_idx].y.to_f64()
+
+        let min_x = if x1 < x2 { x1 } else { x2 }
+        let max_x = if x1 > x2 { x1 } else { x2 }
+        if x + PLAYER_RADIUS < min_x || x - PLAYER_RADIUS > max_x {
+            continue
+        }
+        let min_y = if y1 < y2 { y1 } else { y2 }
+        let max_y = if y1 > y2 { y1 } else { y2 }
+        if y + PLAYER_RADIUS < min_y || y - PLAYER_RADIUS > max_y {
+            continue
+        }
+
+        let d2 = dist_sq_point_segment(x, y, x1, y1, x2, y2)
+        if d2 >= best_d2 {
+            continue
+        }
+
+        if !linedef_blocks_entity(map, heights, ld, z, PLAYER_HEIGHT, false) {
+            continue
+        }
+
+        let wx = x2 - x1
+        let wy = y2 - y1
+        let wlen = det_sqrt(wx * wx + wy * wy)
+        if wlen > 0.001 {
+            best_d2 = d2
+            best_ux = wx / wlen
+            best_uy = wy / wlen
+            found = true
+        }
+    }
+    if found { .Some((best_ux, best_uy)) } else { .None }
+}
+
+priv fn linedef_blocks_entity(
+    map: MapData,
+    heights: SectorHeights,
+    ld: Linedef,
+    z: f64,
+    height: f64,
+    is_monster: bool
+) -> bool {
+    let is_two_sided = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
+    if !is_two_sided {
+        return true
+    }
+    if (ld.flags & ML_BLOCKING) != 0 {
+        return true
+    }
+    if is_monster && (ld.flags & ML_BLOCKMONSTERS) != 0 {
+        return true
+    }
+    if ld.right_sidedef.to_u64() >= map.sidedefs.len() {
+        return true
+    }
+    let f_sec = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_u64()
+    let b_sec = map.sidedefs[ld.left_sidedef.to_u64()].sector.to_u64()
+    if f_sec >= heights.floors.len() || b_sec >= heights.floors.len() {
+        return false
+    }
+    let ff = heights.floors[f_sec]
+    let fc = heights.ceils[f_sec]
+    let bf = heights.floors[b_sec]
+    let bc = heights.ceils[b_sec]
+
+    let open_top = if fc < bc { fc } else { bc }
+    let open_bot = if ff > bf { ff } else { bf }
+    if open_top - open_bot < height {
+        return true
+    }
+    if open_top - z < height {
+        return true
+    }
+    if open_bot - z > MAX_STEP_HEIGHT {
+        return true
+    }
+    if is_monster && abs_f64(ff - bf) > MAX_STEP_HEIGHT {
+        return true
+    }
+    false
 }
 
 pub fn damage_player(mut player: Player, mut game: GameState, dmg: i32) -> () {
@@ -563,43 +862,7 @@ pub fn collides_world(
         if dist_sq_point_segment(x, y, x1, y1, x2, y2) >= r2 {
             continue
         }
-
-        let is_two_sided = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
-        if !is_two_sided {
-            return true
-        }
-        if (ld.flags & ML_BLOCKING) != 0 {
-            return true
-        }
-        if is_monster && (ld.flags & ML_BLOCKMONSTERS) != 0 {
-            return true
-        }
-        if ld.right_sidedef.to_u64() >= map.sidedefs.len() {
-            return true
-        }
-        let f_sec = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_u64()
-        let b_sec = map.sidedefs[ld.left_sidedef.to_u64()].sector.to_u64()
-        if f_sec >= heights.floors.len() || b_sec >= heights.floors.len() {
-            continue
-        }
-        let ff = heights.floors[f_sec]
-        let fc = heights.ceils[f_sec]
-        let bf = heights.floors[b_sec]
-        let bc = heights.ceils[b_sec]
-
-        let open_top = if fc < bc { fc } else { bc }
-        let open_bot = if ff > bf { ff } else { bf }
-        if open_top - open_bot < height {
-            return true
-        }
-        if open_top - z < height {
-            return true
-        }
-        if open_bot - z > MAX_STEP_HEIGHT {
-            return true
-        }
-        // Prevent monsters from walking off high cliffs (> 24 units drop)
-        if is_monster && abs_f64(ff - bf) > MAX_STEP_HEIGHT {
+        if linedef_blocks_entity(map, heights, ld, z, height, is_monster) {
             return true
         }
     }
@@ -698,6 +961,7 @@ priv fn activate_use_linedef(map: MapData, player: Player, mut game: GameState, 
         if ld_idx < game.used_linedefs.len() {
             game.used_linedefs[ld_idx] = 1
         }
+        try_toggle_switch_linedef(map, mut game, ld_idx, false)
         game.level_exit = true
         game.sound_events = game.sound_events | SFX_SWITCH
         return true
@@ -709,10 +973,14 @@ priv fn activate_use_linedef(map: MapData, player: Player, mut game: GameState, 
         if one_shot && ld_idx < game.used_linedefs.len() && game.used_linedefs[ld_idx] != 0 {
             return false
         }
+        if !one_shot && is_switch_busy(map, game, ld_idx) {
+            return false
+        }
         let stay_open = sp == 103 || sp == 61 || sp == 112 || sp == 115
         let speed = if sp == 111 || sp == 114 || sp == 112 || sp == 115 { 8.0 } else { 2.0 }
         let any = trigger_tagged_doors(map, mut game, ld.tag, stay_open, speed)
         if any {
+            try_toggle_switch_linedef(map, mut game, ld_idx, !one_shot)
             game.sound_events = game.sound_events | SFX_SWITCH
             if one_shot && ld_idx < game.used_linedefs.len() {
                 game.used_linedefs[ld_idx] = 1
@@ -727,8 +995,12 @@ priv fn activate_use_linedef(map: MapData, player: Player, mut game: GameState, 
         if one_shot && ld_idx < game.used_linedefs.len() && game.used_linedefs[ld_idx] != 0 {
             return false
         }
+        if !one_shot && is_switch_busy(map, game, ld_idx) {
+            return false
+        }
         let any = trigger_tagged_close_doors(map, mut game, ld.tag)
         if any {
+            try_toggle_switch_linedef(map, mut game, ld_idx, !one_shot)
             game.sound_events = game.sound_events | SFX_SWITCH
             if one_shot && ld_idx < game.used_linedefs.len() {
                 game.used_linedefs[ld_idx] = 1
@@ -743,9 +1015,13 @@ priv fn activate_use_linedef(map: MapData, player: Player, mut game: GameState, 
         if one_shot && ld_idx < game.used_linedefs.len() && game.used_linedefs[ld_idx] != 0 {
             return false
         }
+        if !one_shot && is_switch_busy(map, game, ld_idx) {
+            return false
+        }
         let speed = if sp == 122 || sp == 123 { 8.0 } else { 4.0 }
         let any = trigger_tagged_lifts(map, mut game, ld.tag, speed)
         if any {
+            try_toggle_switch_linedef(map, mut game, ld_idx, !one_shot)
             game.sound_events = game.sound_events | SFX_SWITCH
             if one_shot && ld_idx < game.used_linedefs.len() {
                 game.used_linedefs[ld_idx] = 1
@@ -760,11 +1036,15 @@ priv fn activate_use_linedef(map: MapData, player: Player, mut game: GameState, 
         if one_shot && ld_idx < game.used_linedefs.len() && game.used_linedefs[ld_idx] != 0 {
             return false
         }
+        if !one_shot && is_switch_busy(map, game, ld_idx) {
+            return false
+        }
         let to_lowest = sp == 23 || sp == 60
         let plus8 = sp == 70 || sp == 71
         let speed = if sp == 70 || sp == 71 { -4.0 } else { -2.0 }
         let any = trigger_tagged_floor_lower(map, mut game, ld.tag, to_lowest, plus8, speed)
         if any {
+            try_toggle_switch_linedef(map, mut game, ld_idx, !one_shot)
             game.sound_events = game.sound_events | SFX_SWITCH | SFX_LIFT
             if one_shot && ld_idx < game.used_linedefs.len() {
                 game.used_linedefs[ld_idx] = 1
@@ -779,6 +1059,9 @@ priv fn activate_use_linedef(map: MapData, player: Player, mut game: GameState, 
         if one_shot && ld_idx < game.used_linedefs.len() && game.used_linedefs[ld_idx] != 0 {
             return false
         }
+        if !one_shot && is_switch_busy(map, game, ld_idx) {
+            return false
+        }
         let any = if sp == 7 || sp == 127 {
             let step_h = if sp == 127 { 16.0 } else { 8.0 }
             trigger_build_stairs(map, mut game, ld.tag, step_h)
@@ -786,6 +1069,7 @@ priv fn activate_use_linedef(map: MapData, player: Player, mut game: GameState, 
             trigger_tagged_floor_raise(map, mut game, ld.tag, 2.0)
         }
         if any {
+            try_toggle_switch_linedef(map, mut game, ld_idx, !one_shot)
             game.sound_events = game.sound_events | SFX_SWITCH | SFX_LIFT
             if one_shot && ld_idx < game.used_linedefs.len() {
                 game.used_linedefs[ld_idx] = 1
@@ -1202,6 +1486,227 @@ priv fn step_sector_thinkers(map: MapData, player: Player, mut game: GameState) 
         }
         game.floors[i] = f
     }
+
+    // Repeatable switch button revert timers (35 tics = 1s in classic DOOM)
+    for i in 0..game.buttons.len() {
+        let b = game.buttons[i]
+        if b.timer == 0 {
+            continue
+        }
+        b.timer -= 1
+        if b.timer == 0 {
+            if b.sidedef < game.switch_toggled.len() {
+                game.switch_toggled[b.sidedef] = 0
+            }
+            game.sound_events = game.sound_events | SFX_SWITCH
+        }
+        game.buttons[i] = b
+    }
+}
+
+priv fn sidedef_has_switch_tex(sd: Sidedef) -> bool {
+    find_switch_partner(sd.upper_tex).is_some()
+        || find_switch_partner(sd.middle_tex).is_some()
+        || find_switch_partner(sd.lower_tex).is_some()
+}
+
+priv fn is_switch_busy(map: MapData, game: GameState, ld_idx: u64) -> bool {
+    if ld_idx >= map.linedefs.len() {
+        return false
+    }
+    let sd_idx = map.linedefs[ld_idx].right_sidedef.to_u64()
+    for b in game.buttons {
+        if b.sidedef == sd_idx && b.timer > 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn try_toggle_switch_linedef(map: MapData, mut game: GameState, ld_idx: u64, repeatable: bool) -> () {
+    if ld_idx >= map.linedefs.len() {
+        return
+    }
+    let sd_idx = map.linedefs[ld_idx].right_sidedef.to_u64()
+    if sd_idx >= map.sidedefs.len() || sd_idx >= game.switch_toggled.len() {
+        return
+    }
+    if !sidedef_has_switch_tex(map.sidedefs[sd_idx]) {
+        return
+    }
+    game.switch_toggled[sd_idx] = if game.switch_toggled[sd_idx] == 0 { 1 } else { 0 }
+    if repeatable {
+        for i in 0..game.buttons.len() {
+            let b = game.buttons[i]
+            if b.sidedef == sd_idx {
+                b.timer = DOOM_BUTTON_TIME
+                game.buttons[i] = b
+                return
+            }
+        }
+        game.buttons.push(ButtonThinker { sidedef: sd_idx, timer: DOOM_BUTTON_TIME })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classic DOOM sector light thinkers (p_lights.c)
+// ---------------------------------------------------------------------------
+
+priv fn find_min_surrounding_light(map: MapData, sec_idx: u64, max_light: i16) -> i16 {
+    let min_l = max_light
+    for ld in map.linedefs {
+        if ld.left_sidedef == 65535 || ld.left_sidedef.to_u64() >= map.sidedefs.len() {
+            continue
+        }
+        if ld.right_sidedef == 65535 || ld.right_sidedef.to_u64() >= map.sidedefs.len() {
+            continue
+        }
+        let fs = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_u64()
+        let bs = map.sidedefs[ld.left_sidedef.to_u64()].sector.to_u64()
+        if fs == sec_idx && bs != sec_idx && bs < map.sectors.len() {
+            let nl = map.sectors[bs].light_level
+            if nl < min_l {
+                min_l = nl
+            }
+        } else if bs == sec_idx && fs != sec_idx && fs < map.sectors.len() {
+            let nl = map.sectors[fs].light_level
+            if nl < min_l {
+                min_l = nl
+            }
+        }
+    }
+    min_l
+}
+
+priv fn spawn_light_thinkers(map: MapData, mut rng: DetRng) -> Vec<LightThinker> {
+    let out: Vec<LightThinker> = []
+    for s in 0..map.sectors.len() {
+        let sec = map.sectors[s]
+        let sp = sec.special
+        let max_l = sec.light_level
+        if sp == 1 {
+            // Random off blink (P_SpawnLightFlash)
+            let min_l = find_min_surrounding_light(map, s, max_l)
+            let init_cnt = (rng.next_u8().to_i32() & 64) + 1
+            out.push(LightThinker {
+                sector: s
+                kind: LIGHT_BLINK_RANDOM
+                max_light: max_l
+                min_light: min_l
+                count: init_cnt
+                dark_time: 7
+                bright_time: 64
+                direction: 0
+            })
+        } else if sp == 2 || sp == 3 || sp == 4 || sp == 12 || sp == 13 {
+            // Strobe flash (P_SpawnStrobeFlash)
+            let raw_min = find_min_surrounding_light(map, s, max_l)
+            let min_l: i16 = if raw_min == max_l { 0 } else { raw_min }
+            let dark_t: i32 = if sp == 3 || sp == 12 { 35 } else { 15 }
+            let synced = sp == 12 || sp == 13
+            let init_cnt: i32 = if synced { 1 } else { (rng.next_u8().to_i32() & 7) + 1 }
+            out.push(LightThinker {
+                sector: s
+                kind: LIGHT_STROBE
+                max_light: max_l
+                min_light: min_l
+                count: init_cnt
+                dark_time: dark_t
+                bright_time: 5
+                direction: 0
+            })
+        } else if sp == 8 {
+            // Oscillating glow (P_SpawnGlowingLight)
+            let min_l = find_min_surrounding_light(map, s, max_l)
+            out.push(LightThinker {
+                sector: s
+                kind: LIGHT_GLOW
+                max_light: max_l
+                min_light: min_l
+                count: 0
+                dark_time: 0
+                bright_time: 0
+                direction: -1
+            })
+        } else if sp == 17 {
+            // Fire flicker (P_SpawnFireFlicker)
+            let min_l = find_min_surrounding_light(map, s, max_l) + 16
+            let clamped_min: i16 = if min_l > max_l { max_l } else { min_l }
+            out.push(LightThinker {
+                sector: s
+                kind: LIGHT_FIRE_FLICKER
+                max_light: max_l
+                min_light: clamped_min
+                count: 4
+                dark_time: 4
+                bright_time: 0
+                direction: 0
+            })
+        }
+    }
+    out
+}
+
+priv fn step_light_thinkers(mut game: GameState) -> () {
+    for i in 0..game.lights.len() {
+        let lt = game.lights[i]
+        if lt.sector >= game.sector_lights.len() {
+            continue
+        }
+        if lt.kind == LIGHT_BLINK_RANDOM {
+            lt.count -= 1
+            if lt.count <= 0 {
+                if game.sector_lights[lt.sector] == lt.max_light {
+                    game.sector_lights[lt.sector] = lt.min_light
+                    lt.count = (game.rng.next_u8().to_i32() & lt.dark_time) + 1
+                } else {
+                    game.sector_lights[lt.sector] = lt.max_light
+                    lt.count = (game.rng.next_u8().to_i32() & lt.bright_time) + 1
+                }
+            }
+        } else if lt.kind == LIGHT_STROBE {
+            lt.count -= 1
+            if lt.count <= 0 {
+                if game.sector_lights[lt.sector] == lt.min_light {
+                    game.sector_lights[lt.sector] = lt.max_light
+                    lt.count = lt.bright_time
+                } else {
+                    game.sector_lights[lt.sector] = lt.min_light
+                    lt.count = lt.dark_time
+                }
+            }
+        } else if lt.kind == LIGHT_GLOW {
+            if lt.min_light < lt.max_light {
+                let cur = game.sector_lights[lt.sector]
+                if lt.direction < 0 {
+                    let next = cur - 8
+                    if next <= lt.min_light {
+                        game.sector_lights[lt.sector] = lt.min_light
+                        lt.direction = 1
+                    } else {
+                        game.sector_lights[lt.sector] = next
+                    }
+                } else {
+                    let next = cur + 8
+                    if next >= lt.max_light {
+                        game.sector_lights[lt.sector] = lt.max_light
+                        lt.direction = -1
+                    } else {
+                        game.sector_lights[lt.sector] = next
+                    }
+                }
+            }
+        } else if lt.kind == LIGHT_FIRE_FLICKER {
+            lt.count -= 1
+            if lt.count <= 0 {
+                let amt = ((game.rng.next_u8().to_i32() & 3) * 16).to_i16()
+                let cand = lt.max_light - amt
+                game.sector_lights[lt.sector] = if cand < lt.min_light { lt.min_light } else { cand }
+                lt.count = 4
+            }
+        }
+        game.lights[i] = lt
+    }
 }
 
 priv fn find_lowest_adjacent_ceiling(map: MapData, ceils: Vec<f64>, sec_idx: u64) -> f64 {
@@ -1296,6 +1801,62 @@ pub fn game_floor_ceil_at(map: MapData, heights: SectorHeights, x: f64, y: f64) 
         }
     }
     (0.0, 128.0)
+}
+
+/// Classic DOOM `P_CheckPosition` footprint support: returns the highest passable floor
+/// and lowest ceiling overlapped by the player's bounding circle, enabling smooth stair
+/// climbing and forgiving narrow-bridge footing (e.g. E1M1 zigzag bridge over nukage).
+priv fn player_support_floor_ceil(map: MapData, heights: SectorHeights, x: f64, y: f64, cur_z: f64) -> (f64, f64) {
+    let (best_fl, best_cl) = game_floor_ceil_at(map, heights, x, y)
+    let r2 = PLAYER_RADIUS * PLAYER_RADIUS
+    for ld in map.linedefs {
+        let is_two_sided = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
+        if !is_two_sided || ld.right_sidedef.to_u64() >= map.sidedefs.len() {
+            continue
+        }
+        let v1_idx = ld.v1.to_u64()
+        let v2_idx = ld.v2.to_u64()
+        if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
+            continue
+        }
+        let x1 = map.vertices[v1_idx].x.to_f64()
+        let y1 = map.vertices[v1_idx].y.to_f64()
+        let x2 = map.vertices[v2_idx].x.to_f64()
+        let y2 = map.vertices[v2_idx].y.to_f64()
+        let min_x = if x1 < x2 { x1 } else { x2 }
+        let max_x = if x1 > x2 { x1 } else { x2 }
+        if x + PLAYER_RADIUS < min_x || x - PLAYER_RADIUS > max_x {
+            continue
+        }
+        let min_y = if y1 < y2 { y1 } else { y2 }
+        let max_y = if y1 > y2 { y1 } else { y2 }
+        if y + PLAYER_RADIUS < min_y || y - PLAYER_RADIUS > max_y {
+            continue
+        }
+        if dist_sq_point_segment(x, y, x1, y1, x2, y2) >= r2 {
+            continue
+        }
+        let f_sec = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_u64()
+        let b_sec = map.sidedefs[ld.left_sidedef.to_u64()].sector.to_u64()
+        if f_sec >= heights.floors.len() || b_sec >= heights.floors.len() {
+            continue
+        }
+        let ff = heights.floors[f_sec]
+        let fc = heights.ceils[f_sec]
+        let bf = heights.floors[b_sec]
+        let bc = heights.ceils[b_sec]
+        let open_top = if fc < bc { fc } else { bc }
+        let open_bot = if ff > bf { ff } else { bf }
+        if open_top - open_bot >= PLAYER_HEIGHT && open_bot <= cur_z + MAX_STEP_HEIGHT {
+            if open_bot > best_fl {
+                best_fl = open_bot
+            }
+            if open_top < best_cl {
+                best_cl = open_top
+            }
+        }
+    }
+    (best_fl, best_cl)
 }
 
 pub fn dist_sq_point_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {

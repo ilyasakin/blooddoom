@@ -49,7 +49,7 @@ pub fn Engine.from_wad_bytes(bytes: Vec<u8>) -> Engine fails { WadError } {
     let player = spawn_player(map, game.heights)
     let scratch = RenderScratch.new()
     let fb = Framebuffer.new()
-    render_engine_frame(map, assets, player, game, mut scratch, mut fb)
+    render_engine_frame(map, assets, player, game, 0, mut scratch, mut fb)
     Engine { wad, assets, map, player, game, scratch, fb, ticks: 0 }
 }
 
@@ -68,14 +68,14 @@ pub fn Engine.load_map_by_name(mut eng: Engine, name: str) -> () fails { WadErro
     eng.game = game
     eng.player = player
     eng.ticks = 0
-    render_engine_frame(eng.map, eng.assets, eng.player, eng.game, mut eng.scratch, mut eng.fb)
+    render_engine_frame(eng.map, eng.assets, eng.player, eng.game, eng.ticks, mut eng.scratch, mut eng.fb)
 }
 
 pub fn Engine.step(mut eng: Engine, input_mask: u32) -> () {
     eng.step_ex(input_mask, 0)
 }
 
-pub fn Engine.step_ex(mut eng: Engine, input_mask: u32, turn_mrad: i32) -> () {
+pub fn Engine.step_ex_norender(mut eng: Engine, input_mask: u32, turn_mrad: i32) -> () {
     step_game(eng.map, mut eng.player, mut eng.game, input_mask, turn_mrad)
     eng.ticks += 1
 
@@ -86,8 +86,49 @@ pub fn Engine.step_ex(mut eng: Engine, input_mask: u32, turn_mrad: i32) -> () {
         eng.game.respawn_requested = false
         reload_current_map(mut eng)
     }
+}
 
-    render_engine_frame(eng.map, eng.assets, eng.player, eng.game, mut eng.scratch, mut eng.fb)
+pub fn Engine.render(mut eng: Engine) -> () {
+    render_engine_frame(eng.map, eng.assets, eng.player, eng.game, eng.ticks, mut eng.scratch, mut eng.fb)
+}
+
+/// Renders at an interpolated sub-tic camera pose (`alpha` in `[0, 1]`) plus
+/// immediate mouse look yaw delta (`extra_yaw_mrad`) without mutating simulation state.
+pub fn Engine.render_interp(mut eng: Engine, alpha: f64, extra_yaw_mrad: i32) -> () {
+    let a = clamp_f64(alpha, 0.0, 1.0)
+    if a >= 1.0 && extra_yaw_mrad == 0 {
+        eng.render()
+        return
+    }
+    let p = eng.player
+    let ix = p.prev_x + (p.x - p.prev_x) * a
+    let iy = p.prev_y + (p.y - p.prev_y) * a
+    let iview_z = p.prev_view_z + (p.view_z - p.prev_view_z) * a
+    let da = wrap_angle(p.angle - p.prev_angle)
+    let iangle = wrap_angle(p.prev_angle + da * a + extra_yaw_mrad.to_f64() * 0.001)
+    let (cur_bx, cur_by) = compute_weapon_bob(p, eng.game.weapon)
+    let ibx = p.prev_bob_x + (cur_bx - p.prev_bob_x) * a
+    let iby = p.prev_bob_y + (cur_by - p.prev_bob_y) * a
+    render_engine_frame_at(
+        eng.map,
+        eng.assets,
+        p,
+        eng.game,
+        eng.ticks,
+        ix,
+        iy,
+        iview_z,
+        iangle,
+        ibx,
+        iby,
+        mut eng.scratch,
+        mut eng.fb
+    )
+}
+
+pub fn Engine.step_ex(mut eng: Engine, input_mask: u32, turn_mrad: i32) -> () {
+    eng.step_ex_norender(input_mask, turn_mrad)
+    eng.render()
 }
 
 priv fn advance_to_next_map(mut eng: Engine) -> () {
@@ -96,6 +137,9 @@ priv fn advance_to_next_map(mut eng: Engine) -> () {
     let prev_armor_type = eng.player.armor_type
     let prev_bullets = eng.player.bullets
     let prev_shells = eng.player.shells
+    let prev_rockets = eng.player.rockets
+    let prev_cells = eng.player.cells
+    let prev_backpack = eng.player.has_backpack
     let prev_weapons = eng.player.weapons_owned
     let prev_cur_weapon = eng.game.weapon.current
     let saved_sfx = eng.game.sound_events
@@ -116,6 +160,9 @@ priv fn advance_to_next_map(mut eng: Engine) -> () {
             next_player.armor_type = prev_armor_type
             next_player.bullets = prev_bullets
             next_player.shells = prev_shells
+            next_player.rockets = prev_rockets
+            next_player.cells = prev_cells
+            next_player.has_backpack = prev_backpack
             next_player.weapons_owned = prev_weapons
             next_game.weapon.current = prev_cur_weapon
             next_player.ammo = weapon_ammo(next_player, prev_cur_weapon)
@@ -143,18 +190,54 @@ priv fn render_engine_frame(
     assets: AssetStore,
     player: Player,
     game: GameState,
+    ticks: u64,
     mut scratch: RenderScratch,
     mut fb: Framebuffer
 ) -> () {
-    let sprites = build_render_sprites(assets, game, player.x, player.y)
+    let (bx, by) = compute_weapon_bob(player, game.weapon)
+    render_engine_frame_at(
+        map,
+        assets,
+        player,
+        game,
+        ticks,
+        player.x,
+        player.y,
+        player.view_z,
+        player.angle,
+        bx,
+        by,
+        mut scratch,
+        mut fb
+    )
+}
+
+priv fn render_engine_frame_at(
+    map: MapData,
+    assets: AssetStore,
+    player: Player,
+    game: GameState,
+    ticks: u64,
+    cam_x: f64,
+    cam_y: f64,
+    cam_view_z: f64,
+    cam_angle: f64,
+    bob_x: f64,
+    bob_y: f64,
+    mut scratch: RenderScratch,
+    mut fb: Framebuffer
+) -> () {
+    let sprites = build_render_sprites(assets, game, cam_x, cam_y)
     let weapon = RenderWeapon {
         sprite_name: weapon_sprite_name(game.weapon)
-        bob_x: det_cos(player.bob_phase) * player.bob_amp * 2.5
-        bob_y: abs_f64(det_sin(player.bob_phase)) * player.bob_amp * 2.0 + game.weapon.raise_offset
+        bob_x
+        bob_y
         flash_sprite: weapon_flash_name(game.weapon)
     }
     let pain_u8: u8 = if player.pain_timer > 255 { 255 } else { player.pain_timer.to_u8() }
     let pickup_u8: u8 = if player.pickup_timer > 255 { 255 } else { player.pickup_timer.to_u8() }
+    let max_rockets: i32 = if player.has_backpack { 100 } else { 50 }
+    let max_cells: i32 = if player.has_backpack { 600 } else { 300 }
     let hud = RenderHud {
         health: player.health
         armor: player.armor
@@ -166,15 +249,29 @@ priv fn render_engine_frame(
         kills: game.kills
         total_monsters: game.total_monsters
         level_name: map.name.clone()
+        bullets: player.bullets
+        shells: player.shells
+        rockets: player.rockets
+        cells: player.cells
+        max_bullets: player_max_bullets(player)
+        max_shells: player_max_shells(player)
+        max_rockets
+        max_cells
+        owned_weapons: player.weapons_owned
+        tick: ticks
+        alive: player.alive
+        show_crosshair: false
     }
-    render_frame_full(
+    render_frame_ex(
         map,
         assets,
-        player.x,
-        player.y,
-        player.view_z,
-        player.angle,
+        cam_x,
+        cam_y,
+        cam_view_z,
+        cam_angle,
         game.heights,
+        game.sector_lights,
+        game.switch_toggled,
         sprites,
         weapon,
         hud,
@@ -187,7 +284,7 @@ pub fn Engine.frame_hash(eng: Engine) -> u64 {
     eng.fb.hash_fnv1a()
 }
 
-pub fn Engine.status(eng: Engine) -> EngineStatus {
+priv fn build_status(eng: Engine, hash: u64) -> EngineStatus {
     EngineStatus {
         map_name: eng.map.name.clone()
         lumps: eng.map.lump_count
@@ -198,7 +295,7 @@ pub fn Engine.status(eng: Engine) -> EngineStatus {
         ticks: eng.ticks
         player_x: eng.player.x.to_i64()
         player_y: eng.player.y.to_i64()
-        frame_hash: eng.frame_hash()
+        frame_hash: hash
         player_z: eng.player.z.to_i64()
         player_angle_mrad: (eng.player.angle * 1000.0).to_i64()
         health: eng.player.health
@@ -215,8 +312,20 @@ pub fn Engine.status(eng: Engine) -> EngineStatus {
     }
 }
 
+pub fn Engine.status(eng: Engine) -> EngineStatus {
+    build_status(eng, eng.frame_hash())
+}
+
+pub fn Engine.status_fast(eng: Engine) -> EngineStatus {
+    build_status(eng, 0)
+}
+
 pub fn Engine.status_json(eng: Engine) -> str {
     std.json.encode(eng.status())
+}
+
+pub fn Engine.status_json_fast(eng: Engine) -> str {
+    std.json.encode(eng.status_fast())
 }
 
 pub fn Engine.to_ppm(eng: Engine) -> Vec<u8> {
