@@ -19,8 +19,12 @@ import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import {
+  EPISODE4_SPMUS,
+  SFX_ID,
+  SFX_ID_TABLE,
   decodeDmxSound,
   mapNameToMusicLump,
+  parseMus,
   parseMusicLump,
   parseWadAudioLumps,
 } from '../web/doom-audio.js';
@@ -31,9 +35,9 @@ const nativeBin = join(rootDir, 'dist', 'blooddoom');
 const wasmPath = join(rootDir, 'dist', 'blooddoom.wasm');
 
 const FB_BYTES = 320 * 200 * 4;
-const STATUS_CAP = 16384;
+const STATUS_CAP = 32768;
 
-// Input bitmasks matching core/src/engine.blood
+// Input bitmasks matching core/src/game.blood
 const FWD = 1;
 const BACK = 2;
 const LEFT = 4;
@@ -46,6 +50,7 @@ const RUN = 256;
 const WPN1 = 512;
 const WPN2 = 1024;
 const WPN3 = 2048;
+const WPN5 = 8192;
 
 const demoCases = [
   { name: 'demo: spawn frame (0 ticks)', seq: [] },
@@ -102,10 +107,11 @@ function extractHashStr(rawJson) {
   return m ? m[1] : '0';
 }
 
-function runNative(seq, wadPath = null) {
+function runNative(seq, wadPath = null, extraArgs = []) {
   const arg = seq.length ? seq.join(',') : 'none';
   const args = ['--run-seq', arg];
   if (wadPath) args.push(wadPath);
+  for (const a of extraArgs) args.push(a);
   const res = spawnSync(nativeBin, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
   if (res.status !== 0) {
     throw new Error(`native failed (status=${res.status}): ${res.stderr}`);
@@ -125,6 +131,7 @@ async function createWasmHarness() {
   const e = instance.exports;
   if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors();
   const dec = new TextDecoder();
+  const enc = new TextEncoder();
 
   const rgbaPtr = e.blood_alloc(FB_BYTES, 16) >>> 0;
   const statusPtr = e.blood_alloc(STATUS_CAP, 16) >>> 0;
@@ -199,6 +206,151 @@ async function createWasmHarness() {
       typeof e.blooddoom_tick_only === 'function' &&
       typeof e.blooddoom_render_interp === 'function'
     );
+  }
+
+  function hasExtendedExports() {
+    return (
+      typeof e.blooddoom_save === 'function' &&
+      typeof e.blooddoom_load === 'function' &&
+      typeof e.blooddoom_cheat === 'function' &&
+      typeof e.blooddoom_command === 'function' &&
+      typeof e.blooddoom_add_pwad === 'function' &&
+      typeof e.blooddoom_drain_sfx === 'function'
+    );
+  }
+
+  function snapshotHandle(handle) {
+    const n = Number(e.blooddoom_snapshot(handle, rgbaPtr, FB_BYTES, statusPtr, STATUS_CAP));
+    if (n < 0) throw new Error(`blooddoom_snapshot error code ${n}`);
+    const raw = dec.decode(new Uint8Array(e.memory.buffer, statusPtr, n)).trim();
+    const status = JSON.parse(raw);
+    const rgba = Buffer.from(new Uint8Array(e.memory.buffer, rgbaPtr, FB_BYTES));
+    return { raw, status, hashStr: extractHashStr(raw), rgba };
+  }
+
+  function saveHandle(handle) {
+    let cap = 262144;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ptr = e.blood_alloc(cap, 16) >>> 0;
+      try {
+        const n = Number(e.blooddoom_save(handle, ptr, cap));
+        if (n >= 0) {
+          return dec.decode(new Uint8Array(e.memory.buffer, ptr, n));
+        }
+        if (attempt === 0 && -n > cap) {
+          cap = -n;
+          continue;
+        }
+        throw new Error(`blooddoom_save failed (${n})`);
+      } finally {
+        e.blood_free(ptr, cap);
+      }
+    }
+    throw new Error('blooddoom_save failed');
+  }
+
+  function loadHandle(handle, json) {
+    const buf = enc.encode(json);
+    const ptr = e.blood_alloc(buf.length, 16) >>> 0;
+    try {
+      new Uint8Array(e.memory.buffer, ptr, buf.length).set(buf);
+      const rc = Number(e.blooddoom_load(handle, ptr, buf.length));
+      if (rc < 0) throw new Error(`blooddoom_load failed (${rc})`);
+    } finally {
+      e.blood_free(ptr, buf.length);
+    }
+  }
+
+  function cheatHandle(handle, code) {
+    const buf = enc.encode(code);
+    const ptr = e.blood_alloc(buf.length, 16) >>> 0;
+    try {
+      new Uint8Array(e.memory.buffer, ptr, buf.length).set(buf);
+      const n = Number(e.blooddoom_cheat(handle, ptr, buf.length, statusPtr, STATUS_CAP));
+      if (n < 0) throw new Error(`blooddoom_cheat failed (${n})`);
+      return n > 0 ? dec.decode(new Uint8Array(e.memory.buffer, statusPtr, n)) : '';
+    } finally {
+      e.blood_free(ptr, buf.length);
+    }
+  }
+
+  function runExtendedScenario(wadBytes, opts = {}) {
+    const wad = allocWad(wadBytes);
+    let handle = 0n;
+    try {
+      handle = e.blooddoom_create(wad.ptr, wad.len);
+      if (handle === 0n) throw new Error('blooddoom_create returned 0');
+    } finally {
+      if (wad.ptr) e.blood_free(wad.ptr, wad.len);
+    }
+    try {
+      if (opts.warpCode) {
+        const rc = Number(e.blooddoom_command(handle, 3, opts.warpCode));
+        if (rc !== 1) throw new Error(`blooddoom_command warp ${opts.warpCode} failed (${rc})`);
+      }
+      let cheatMsg = '';
+      if (opts.cheat) {
+        cheatMsg = cheatHandle(handle, opts.cheat);
+      }
+      for (const mask of (opts.seq || [])) {
+        const n = Number(e.blooddoom_step(handle, mask >>> 0, 0, rgbaPtr, FB_BYTES, statusPtr, STATUS_CAP));
+        if (n < 0) throw new Error(`blooddoom_step failed (${n})`);
+      }
+      let preSave = null;
+      let savedJson = '';
+      if (opts.saveRoundtrip) {
+        preSave = snapshotHandle(handle);
+        savedJson = saveHandle(handle);
+        // Mutate engine state before loading back to prove load restores everything cleanly
+        e.blooddoom_step(handle, BACK | LEFT | FIRE, 0, rgbaPtr, FB_BYTES, statusPtr, STATUS_CAP);
+        loadHandle(handle, savedJson);
+      }
+      const postLoad = opts.saveRoundtrip ? snapshotHandle(handle) : null;
+      for (const mask of (opts.postSeq || [])) {
+        const n = Number(e.blooddoom_step(handle, mask >>> 0, 0, rgbaPtr, FB_BYTES, statusPtr, STATUS_CAP));
+        if (n < 0) throw new Error(`blooddoom_step postSeq failed (${n})`);
+      }
+      const finalSnap = snapshotHandle(handle);
+      return { ...finalSnap, preSave, postLoad, savedJson, cheatMsg };
+    } finally {
+      e.blooddoom_destroy(handle);
+    }
+  }
+
+  function verifyAutomapAndDrainSfx(wadBytes = null) {
+    const wad = allocWad(wadBytes);
+    let handle = 0n;
+    try {
+      handle = e.blooddoom_create(wad.ptr, wad.len);
+      if (handle === 0n) throw new Error('blooddoom_create returned 0');
+    } finally {
+      if (wad.ptr) e.blood_free(wad.ptr, wad.len);
+    }
+    try {
+      const normal = snapshotHandle(handle);
+      const modeOn = Number(e.blooddoom_command(handle, 1, 0));
+      const amap = snapshotHandle(handle);
+      const zoomRc = Number(e.blooddoom_command(handle, 2, 1));
+      const modeOff = Number(e.blooddoom_command(handle, 1, 0));
+      if (modeOn !== 1 || modeOff !== 0 || zoomRc !== 0) {
+        throw new Error(`automap command failed: on=${modeOn}, off=${modeOff}, zoom=${zoomRc}`);
+      }
+      if (Buffer.compare(normal.rgba, amap.rgba) === 0) {
+        throw new Error('automap toggle did not change framebuffer');
+      }
+      const sfxBits = Number(e.blooddoom_tick_only(handle, FIRE, 0));
+      if (sfxBits < 0) throw new Error(`tick_only FIRE failed (${sfxBits})`);
+      const dn = Number(e.blooddoom_drain_sfx(handle, statusPtr, STATUS_CAP));
+      if (dn <= 0) throw new Error(`drain_sfx expected spatial events after FIRE, got ${dn}`);
+      const drained = JSON.parse(dec.decode(new Uint8Array(e.memory.buffer, statusPtr, dn)));
+      if (!Array.isArray(drained) || drained.length === 0 || drained[0].id !== SFX_ID.PISTOL) {
+        throw new Error(`unexpected drained spatial_sfx: ${JSON.stringify(drained)}`);
+      }
+      const dn2 = Number(e.blooddoom_drain_sfx(handle, statusPtr, STATUS_CAP));
+      if (dn2 !== 0) throw new Error(`second drain_sfx should be 0, got ${dn2}`);
+    } finally {
+      e.blooddoom_destroy(handle);
+    }
   }
 
   function runFastInterp(seq, wadBytes = null) {
@@ -298,7 +450,40 @@ async function createWasmHarness() {
     }
   }
 
-  return { runBatch, runPersistent, hasFastExports, runFastInterp, benchmarkPersistent };
+  return {
+    runBatch,
+    runPersistent,
+    hasFastExports,
+    hasExtendedExports,
+    runFastInterp,
+    runExtendedScenario,
+    verifyAutomapAndDrainSfx,
+    benchmarkPersistent,
+  };
+}
+
+function verifyAudioQuirks() {
+  // 1. Episode 4 spmus[] mapping
+  if (mapNameToMusicLump('E4M1') !== 'D_E3M4' || mapNameToMusicLump('E4M9') !== 'D_E1M9') {
+    throw new Error('Episode 4 spmus[] mapping failed');
+  }
+  if (Object.keys(EPISODE4_SPMUS).length !== 9) {
+    throw new Error('Expected 9 Episode 4 spmus entries');
+  }
+  // 2. MUS controller bit-7 clamp to 0x7F
+  const mus = new Uint8Array([
+    0x4d, 0x55, 0x53, 0x1a, 4, 0, 16, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    0x40, 3, 128, 0x60,
+  ]);
+  const parsed = parseMus(mus);
+  if (!parsed.events[0] || parsed.events[0].value !== 127) {
+    throw new Error(`MUS bit-7 clamp failed: got ${parsed.events[0]?.value}`);
+  }
+  // 3. 43 spatial SFX IDs defined
+  if (Object.keys(SFX_ID).length !== 43 || Object.keys(SFX_ID_TABLE).length !== 43) {
+    throw new Error('Expected 43 spatial SFX_ID entries');
+  }
+  console.log('  PASS  doom-audio.js quirks: MUS bit-7 clamp (0x7F), E4 spmus[] (9 tracks), 43 spatial SFX IDs');
 }
 
 function verifyWadAudio(wadBytes, label, expectedFormat) {
@@ -341,9 +526,60 @@ async function main() {
     throw new Error('Expected blooddoom_tick_only and blooddoom_render_interp Wasm exports');
   }
   console.log('  PASS  Fast interactive exports present (blooddoom_tick_only + blooddoom_render_interp)');
+  if (!wasm.hasExtendedExports()) {
+    throw new Error('Expected blooddoom_save/load/cheat/command/add_pwad/drain_sfx Wasm exports');
+  }
+  console.log('  PASS  Extended Wasm exports present (save, load, cheat, command, add_pwad, drain_sfx)');
+  verifyAudioQuirks();
+  wasm.verifyAutomapAndDrainSfx(null);
+  console.log('  PASS  Wasm Automap toggle/zoom + drain_sfx spatial SFX queue verified');
 
   let passed = 0;
   let failed = 0;
+  let totalCases = 0;
+
+  function checkExtendedParity(name, wadPath, wadBytes, opts) {
+    totalCases++;
+    const extraArgs = [];
+    if (opts.warpName) extraArgs.push('-warp', opts.warpName);
+    if (opts.cheat) extraArgs.push('--cheat', opts.cheat);
+    if (opts.saveRoundtrip) extraArgs.push('--save-roundtrip');
+    if (opts.postSeq && opts.postSeq.length > 0) extraArgs.push('--post-seq', opts.postSeq.join(','));
+
+    const nRes = runNative(opts.seq || [], wadPath, extraArgs);
+    const wRes = wasm.runExtendedScenario(wadBytes, opts);
+    let ok = nRes.raw === wRes.raw && nRes.hashStr !== '0';
+    if (opts.saveRoundtrip) {
+      const roundtripExact =
+        wRes.preSave &&
+        wRes.postLoad &&
+        wRes.preSave.raw === wRes.postLoad.raw &&
+        Buffer.compare(wRes.preSave.rgba, wRes.postLoad.rgba) === 0;
+      // Also compare against uninterrupted run (without save/load)
+      const combined = [...(opts.seq || []), ...(opts.postSeq || [])];
+      const uninterrupted = wasm.runExtendedScenario(wadBytes, {
+        warpCode: opts.warpCode,
+        cheat: opts.cheat,
+        seq: combined,
+      });
+      ok = ok && roundtripExact && wRes.raw === uninterrupted.raw && Buffer.compare(wRes.rgba, uninterrupted.rgba) === 0;
+    }
+    if (opts.expectMap) {
+      ok = ok && wRes.status.map_name === opts.expectMap;
+    }
+    if (opts.expectCheat) {
+      ok = ok && wRes.status.armor === 200 && (wRes.status.keys_mask & 7) === 7;
+    }
+    if (ok) {
+      passed++;
+      console.log(`  PASS  ${name.padEnd(56)} hash=${nRes.hashStr} map=${nRes.status.map_name}`);
+    } else {
+      failed++;
+      console.error(`  FAIL  ${name}`);
+      console.error(`    native: ${nRes.raw}`);
+      console.error(`    wasm:   ${wRes.raw}`);
+    }
+  }
 
   function runSuite(cases, wadPath = null, wadBytes = null) {
     for (const c of cases) {
@@ -382,16 +618,45 @@ async function main() {
     }
   }
 
+  totalCases += demoCases.length;
   runSuite(demoCases);
+  checkExtendedParity('demo: save/load deterministic roundtrip (25 ticks)', null, null, {
+    seq: [FWD, FWD, RIGHT, FIRE, 0, 0, FWD | RUN, USE, 0, FWD],
+    saveRoundtrip: true,
+    postSeq: [FWD, LEFT, FIRE, 0, 0, FWD, SRIGHT, FWD, 0, 0, WPN1, FIRE, 0, WPN2, 0],
+  });
+  checkExtendedParity('demo: IDKFA cheat + weapon 5 rocket switch (10 ticks)', null, null, {
+    cheat: 'IDKFA',
+    seq: [WPN5, 0, 0, FWD, FWD, RIGHT, 0, 0, FWD, 0],
+    expectCheat: true,
+  });
 
   const doom1Path = findWad('doom1.wad');
-  let totalCases = demoCases.length;
   if (doom1Path) {
     const wadBytes = readFileSync(doom1Path);
     console.log(`\n--- DOOM Shareware v1.9 E1M1 Differential Parity (${doom1Path}, ${(wadBytes.length / 1048576).toFixed(2)} MiB) ---`);
     verifyWadAudio(wadBytes, 'doom1.wad', 'mus');
     totalCases += doom1Cases.length;
     runSuite(doom1Cases, doom1Path, wadBytes);
+    checkExtendedParity('doom1.wad: warp E1M2 + walk 15 ticks', doom1Path, wadBytes, {
+      warpName: 'E1M2',
+      warpCode: 12,
+      seq: Array(15).fill(FWD),
+      expectMap: 'E1M2',
+    });
+    checkExtendedParity('doom1.wad: warp E1M8 + walk 15 ticks', doom1Path, wadBytes, {
+      warpName: 'E1M8',
+      warpCode: 18,
+      seq: Array(15).fill(FWD),
+      expectMap: 'E1M8',
+    });
+    checkExtendedParity('doom1.wad: IDKFA cheat + save/load roundtrip', doom1Path, wadBytes, {
+      cheat: 'IDKFA',
+      seq: [FWD, FWD, FIRE, 0, 0, RIGHT, RIGHT, FWD],
+      saveRoundtrip: true,
+      postSeq: [FWD, LEFT, WPN5, 0, 0, FWD, 0, 0],
+      expectCheat: true,
+    });
 
     const bench = wasm.benchmarkPersistent(wadBytes, 120);
     console.log(
@@ -410,6 +675,25 @@ async function main() {
     verifyWadAudio(wadBytes, 'freedoom1.wad', 'midi');
     totalCases += freedoomCases.length;
     runSuite(freedoomCases, freedoomPath, wadBytes);
+    checkExtendedParity('freedoom1.wad: warp E1M2 + walk 15 ticks', freedoomPath, wadBytes, {
+      warpName: 'E1M2',
+      warpCode: 12,
+      seq: Array(15).fill(FWD),
+      expectMap: 'E1M2',
+    });
+    checkExtendedParity('freedoom1.wad: warp E1M8 + walk 15 ticks', freedoomPath, wadBytes, {
+      warpName: 'E1M8',
+      warpCode: 18,
+      seq: Array(15).fill(FWD),
+      expectMap: 'E1M8',
+    });
+    checkExtendedParity('freedoom1.wad: IDKFA cheat + save/load roundtrip', freedoomPath, wadBytes, {
+      cheat: 'IDKFA',
+      seq: [FWD, FWD, FIRE, 0, 0, LEFT, LEFT, FWD],
+      saveRoundtrip: true,
+      postSeq: [FWD, RIGHT, WPN5, 0, 0, FWD, 0, 0],
+      expectCheat: true,
+    });
 
     const bench = wasm.benchmarkPersistent(wadBytes, 120);
     console.log(

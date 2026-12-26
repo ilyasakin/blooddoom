@@ -10,6 +10,17 @@ priv fn create_engine_from_slice(wad: [u8]) -> blooddoom.Engine fails { blooddoo
     }
 }
 
+priv fn write_str_to_slice(s: str, mut out: [u8]) -> i64 {
+    let n = s.len()
+    if n > out.len() {
+        return -(n.to_i64())
+    }
+    for i in 0..n {
+        out[i] = s.byte(i)
+    }
+    n.to_i64()
+}
+
 priv fn write_outputs_with_status(
     eng: blooddoom.Engine,
     status: str,
@@ -19,14 +30,7 @@ priv fn write_outputs_with_status(
     if out_rgba.len() >= blooddoom.FB_BYTES {
         let _ = std.slice.copy_bytes(mut out_rgba, eng.fb.rgba.view_of())
     }
-    let n = status.len()
-    if n > out_status.len() {
-        return -(n.to_i64())
-    }
-    for i in 0..n {
-        out_status[i] = status.byte(i)
-    }
-    n.to_i64()
+    write_str_to_slice(status, mut out_status)
 }
 
 priv fn write_outputs(eng: blooddoom.Engine, mut out_rgba: [u8], mut out_status: [u8]) -> i64 {
@@ -88,7 +92,8 @@ pub fn blooddoom_step(
 
 /// Advances persistent engine `handle` by 1 deterministic 35 Hz simulation tick WITHOUT
 /// rendering, JSON encoding, or framebuffer hashing.
-/// Returns `sound_events` bitmask (>= 0), or < 0 on error.
+/// Returns `sound_events` bitmask (with bit 30 `0x40000000` set when spatial SFX are queued),
+/// or < 0 on error.
 @export("blooddoom_tick_only")
 pub fn blooddoom_tick_only(handle: u64, input_mask: u32, turn_mrad: i32) -> i64 {
     if handle == 0 {
@@ -98,9 +103,150 @@ pub fn blooddoom_tick_only(handle: u64, input_mask: u32, turn_mrad: i32) -> i64 
         return -2
     }
     eng.step_ex_norender(input_mask, turn_mrad)
-    let sfx = eng.game.sound_events.to_i64()
+    let base_sfx = eng.game.sound_events
+    let sfx = if !eng.pending_sfx.is_empty() {
+        (base_sfx | 0x40000000).to_i64()
+    } else {
+        base_sfx.to_i64()
+    }
     std.hot.box_put(handle, move eng)
     sfx
+}
+
+/// Drains accumulated 3D spatial sound events since the last drain into `out_json`.
+/// Returns 0 with zero allocations when empty, JSON byte length when non-empty, or < 0 on error.
+@export("blooddoom_drain_sfx")
+pub fn blooddoom_drain_sfx(handle: u64, mut out_json: [u8]) -> i64 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<blooddoom.Engine>(handle) else {
+        return -2
+    }
+    let json = eng.drain_spatial_sfx_json()
+    let n = if json.is_empty() {
+        0
+    } else {
+        write_str_to_slice(json, mut out_json)
+    }
+    std.hot.box_put(handle, move eng)
+    n
+}
+
+/// Serializes full deterministic Engine state as JSON into `out_json`.
+/// Returns byte length, -(needed_len) if `out_json` is too small, or -1/-2 on invalid handle.
+@export("blooddoom_save")
+pub fn blooddoom_save(handle: u64, mut out_json: [u8]) -> i64 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<blooddoom.Engine>(handle) else {
+        return -2
+    }
+    let json = eng.save_state_json()
+    let n = write_str_to_slice(json, mut out_json)
+    std.hot.box_put(handle, move eng)
+    n
+}
+
+/// Restores deterministic Engine state from `json`. Returns 0 on success, < 0 on error.
+@export("blooddoom_load")
+pub fn blooddoom_load(handle: u64, json: [u8]) -> i64 {
+    if handle == 0 {
+        return -1
+    }
+    let text = try {
+        std.text.from_utf8_slice(json)?
+    } catch {
+        std.Malformed { .. } => return -3
+    }
+    let .Some(eng) = std.hot.try_box_take<blooddoom.Engine>(handle) else {
+        return -2
+    }
+    let rc: i64 = try {
+        eng.load_state_json(text)?
+        0
+    } catch {
+        blooddoom.WadError { .. } => -4
+    }
+    std.hot.box_put(handle, move eng)
+    rc
+}
+
+/// Applies a classic DOOM cheat code (`IDDQD`, `IDKFA`, `IDCLEV##`, etc.) and writes any
+/// resulting HUD message into `out_msg`. Returns message byte length (0 if unrecognized), or < 0.
+@export("blooddoom_cheat")
+pub fn blooddoom_cheat(handle: u64, code: [u8], mut out_msg: [u8]) -> i64 {
+    if handle == 0 {
+        return -1
+    }
+    let code_str = try {
+        std.text.from_utf8_slice(code)?
+    } catch {
+        std.Malformed { .. } => return -3
+    }
+    let .Some(eng) = std.hot.try_box_take<blooddoom.Engine>(handle) else {
+        return -2
+    }
+    let msg = eng.apply_cheat(code_str)
+    let n = if msg.is_empty() {
+        0
+    } else {
+        write_str_to_slice(msg, mut out_msg)
+    }
+    std.hot.box_put(handle, move eng)
+    n
+}
+
+/// Executes an engine command:
+///   `cmd == 1`: toggle automap (returns new automap mode 0/1)
+///   `cmd == 2`: zoom automap (`arg > 0` zoom in, `< 0` zoom out, `0` reset; returns 0)
+///   `cmd == 3`: warp to map (`arg = ep*10+map`, e.g. 12=E1M2, 18=E1M8, 101=MAP01; returns 1 or -4)
+@export("blooddoom_command")
+pub fn blooddoom_command(handle: u64, cmd: u32, arg: i32) -> i64 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<blooddoom.Engine>(handle) else {
+        return -2
+    }
+    let rc: i64 = if cmd == 1 {
+        eng.toggle_automap()
+        eng.game.automap_mode.to_i64()
+    } else if cmd == 2 {
+        eng.zoom_automap(arg)
+        0
+    } else if cmd == 3 {
+        if eng.warp_to_episode_map(arg) { 1 } else { -4 }
+    } else {
+        -3
+    }
+    std.hot.box_put(handle, move eng)
+    rc
+}
+
+/// Overlays a PWAD onto the active IWAD and reloads the active map. Returns 0 on success, < 0 on error.
+@export("blooddoom_add_pwad")
+pub fn blooddoom_add_pwad(handle: u64, pwad: [u8]) -> i64 {
+    if handle == 0 {
+        return -1
+    }
+    if pwad.len() == 0 {
+        return -3
+    }
+    let .Some(eng) = std.hot.try_box_take<blooddoom.Engine>(handle) else {
+        return -2
+    }
+    let buf = std.bytes.Bytes.with_capacity(pwad.len())
+    buf.push_bytes(pwad)
+    let rc: i64 = try {
+        eng.add_pwad_bytes(std.bytes.Bytes.into_vec(move buf))?
+        0
+    } catch {
+        blooddoom.WadError { .. } => -4
+    }
+    std.hot.box_put(handle, move eng)
+    rc
 }
 
 /// Renders an interpolated sub-tic frame (`alpha` in `[0,1]`, `extra_yaw_mrad`) without
