@@ -1,0 +1,771 @@
+namespace blooddoom
+
+/// DOOM column-post Patch (sprites, HUD elements, and wall texture patches).
+/// Pixel layout is column-major: `idx = x * height + y`, length == `width * height`.
+/// `opaque[idx]` is 1 for opaque pixels and 0 for transparent pixels (lossless 256-color).
+pub struct Patch {
+    name: str
+    width: u16
+    height: u16
+    left_offset: i16
+    top_offset: i16
+    pixels: Vec<u8>
+    opaque: Vec<u8>
+}
+
+/// Composited DOOM wall texture built from PNAMES + TEXTURE1/TEXTURE2.
+/// Pixel layout is column-major: `idx = x * height + y`, length == `width * height`.
+/// `opaque[idx]` is 1 for opaque pixels and 0 for transparent pixels.
+pub struct Texture {
+    name: str
+    width: u16
+    height: u16
+    pixels: Vec<u8>
+    opaque: Vec<u8>
+}
+
+/// 64x64 DOOM floor/ceiling flat.
+/// Pixel layout is row-major: `idx = (y & 63) * 64 + (x & 63)`, length == 4096.
+pub struct Flat {
+    name: str
+    pixels: Vec<u8>
+}
+
+/// Resolved sprite index plus horizontal mirror flag (for 8-char dual rotations like `POSSA2A8`).
+@derive(Copy)
+pub struct SpriteRef {
+    id: u64
+    flip: bool
+}
+
+/// Pre-resolved wall texture indices for one `Sidedef` (`-1` = none/missing).
+@derive(Copy)
+pub struct SidedefTexIds {
+    upper: i32
+    lower: i32
+    middle: i32
+}
+
+/// Pre-resolved floor/ceiling flat indices for one `Sector` (`-1` = missing).
+@derive(Copy)
+pub struct SectorFlatIds {
+    floor_flat: i32
+    ceiling_flat: i32
+    is_sky_ceil: bool
+    is_sky_floor: bool
+}
+
+/// Pre-resolved texture & flat IDs for a loaded `MapData`, avoiding string hashing in inner loops.
+pub struct MapAssets {
+    sidedef_tex: Vec<SidedefTexIds>
+    sector_flats: Vec<SectorFlatIds>
+    sky_tex: i32
+}
+
+/// Decoded WAD graphics, palettes, colormaps, textures, flats, sprites, and HUD patches.
+pub struct AssetStore {
+    palette: Vec<Rgb>
+    palettes: Vec<Vec<Rgb>>
+    colormaps: Vec<u8>
+    has_colormap: bool
+    textures: Vec<Texture>
+    tex_index: Map<str, u64>
+    flats: Vec<Flat>
+    flat_index: Map<str, u64>
+    sprites: Vec<Patch>
+    sprite_index: Map<str, u64>
+    sprite_lookup: Map<str, SpriteRef>
+    patches: Vec<Patch>
+    patch_index: Map<str, u64>
+    sky_tex: Option<u64>
+}
+
+pub fn Patch.pixel(p: Patch, x: u64, y: u64) -> u8 {
+    let w = p.width.to_u64()
+    let h = p.height.to_u64()
+    if x >= w || y >= h {
+        return 0
+    }
+    p.pixels[x * h + y]
+}
+
+pub fn Patch.is_opaque(p: Patch, x: u64, y: u64) -> bool {
+    let w = p.width.to_u64()
+    let h = p.height.to_u64()
+    if x >= w || y >= h {
+        return false
+    }
+    p.opaque[x * h + y] != 0
+}
+
+pub fn Texture.pixel(t: Texture, x: u64, y: u64) -> u8 {
+    let w = t.width.to_u64()
+    let h = t.height.to_u64()
+    if w == 0 || h == 0 {
+        return 0
+    }
+    let tx = x % w
+    let ty = y % h
+    t.pixels[tx * h + ty]
+}
+
+pub fn Texture.is_opaque(t: Texture, x: u64, y: u64) -> bool {
+    let w = t.width.to_u64()
+    let h = t.height.to_u64()
+    if w == 0 || h == 0 {
+        return false
+    }
+    let tx = x % w
+    let ty = y % h
+    t.opaque[tx * h + ty] != 0
+}
+
+pub fn Flat.pixel(f: Flat, x: u64, y: u64) -> u8 {
+    if f.pixels.len() < 4096 {
+        return 0
+    }
+    f.pixels[((y & 63) << 6) | (x & 63)]
+}
+
+/// Returns an empty `AssetStore` with default grayscale palette and identity colormap.
+pub fn AssetStore.empty() -> AssetStore {
+    let base_pal = default_palette()
+    let palettes: Vec<Vec<Rgb>> = [base_pal.clone()]
+    AssetStore {
+        palette: base_pal
+        palettes
+        colormaps: identity_colormaps()
+        has_colormap: false
+        textures: []
+        tex_index: Map.new()
+        flats: []
+        flat_index: Map.new()
+        sprites: []
+        sprite_index: Map.new()
+        sprite_lookup: Map.new()
+        patches: []
+        patch_index: Map.new()
+        sky_tex: .None
+    }
+}
+
+/// Decodes all palettes, colormaps, wall textures, flats, sprites, and HUD patches from a `WadFile`.
+/// Handles missing lumps gracefully (e.g., built-in demo WAD without textures/flats/sprites/STBAR).
+pub fn AssetStore.from_wad(w: WadFile) -> AssetStore {
+    // Build O(1) lump name -> lump index lookup once (last occurrence wins for PWAD overrides)
+    let lump_map: Map<str, u64> = Map.new()
+    for i in 0..w.lumps.len() {
+        lump_map.insert(w.lumps[i].name.clone(), i)
+    }
+
+    // 1. PLAYPAL (up to 14 x 256 RGB palettes)
+    let palettes = load_palettes(w, lump_map)
+    let palette = if !palettes.is_empty() { palettes[0].clone() } else { default_palette() }
+
+    // 2. COLORMAP (34 x 256 table with identity fallback)
+    let (colormaps, has_colormap) = load_colormaps(w, lump_map)
+
+    // 3. PNAMES + TEXTURE1 + TEXTURE2
+    let textures: Vec<Texture> = []
+    let tex_index: Map<str, u64> = Map.new()
+    let pnames = load_pnames(w, lump_map)
+    if !pnames.is_empty() {
+        if lump_map.lookup("TEXTURE1") is .Some(t1_idx) {
+            load_texture_lump(w, t1_idx, pnames, lump_map, mut textures, mut tex_index)
+        }
+        if lump_map.lookup("TEXTURE2") is .Some(t2_idx) {
+            load_texture_lump(w, t2_idx, pnames, lump_map, mut textures, mut tex_index)
+        }
+    }
+
+    // 4. Flats (F_START/FF_START .. F_END/FF_END)
+    let flats: Vec<Flat> = []
+    let flat_index: Map<str, u64> = Map.new()
+    load_flats(w, mut flats, mut flat_index)
+
+    // 5. Sprites (S_START/SS_START .. S_END/SS_END)
+    let sprites: Vec<Patch> = []
+    let sprite_index: Map<str, u64> = Map.new()
+    let sprite_lookup: Map<str, SpriteRef> = Map.new()
+    load_sprites(w, mut sprites, mut sprite_index, mut sprite_lookup)
+
+    // 6. HUD / UI patches (STBAR, STTNUM0..9, STTPRCNT, STTMINUS, STKEYS0..8, STF*, STYSNUM*, STGNUM*, STARMS)
+    let patches: Vec<Patch> = []
+    let patch_index: Map<str, u64> = Map.new()
+    load_hud_patches(w, mut patches, mut patch_index)
+
+    // 7. Resolve default sky texture (SKY1 -> SKY2 -> SKY3 -> SKY4)
+    let sky_tex = resolve_default_sky(tex_index)
+
+    AssetStore {
+        palette
+        palettes
+        colormaps
+        has_colormap
+        textures
+        tex_index
+        flats
+        flat_index
+        sprites
+        sprite_index
+        sprite_lookup
+        patches
+        patch_index
+        sky_tex
+    }
+}
+
+pub fn AssetStore.find_texture(assets: AssetStore, name: str) -> Option<u64> {
+    if name.is_empty() || name == "-" {
+        return .None
+    }
+    if assets.tex_index.lookup(name) is .Some(id) {
+        return .Some(id)
+    }
+    assets.tex_index.lookup(to_upper_ascii(name))
+}
+
+pub fn AssetStore.find_flat(assets: AssetStore, name: str) -> Option<u64> {
+    if name.is_empty() || name == "-" {
+        return .None
+    }
+    if assets.flat_index.lookup(name) is .Some(id) {
+        return .Some(id)
+    }
+    assets.flat_index.lookup(to_upper_ascii(name))
+}
+
+pub fn AssetStore.find_sprite(assets: AssetStore, name: str) -> Option<u64> {
+    if name.is_empty() {
+        return .None
+    }
+    if assets.sprite_index.lookup(name) is .Some(id) {
+        return .Some(id)
+    }
+    assets.sprite_index.lookup(to_upper_ascii(name))
+}
+
+/// Fast O(1) lookup by 4-char sprite prefix, ASCII frame byte (e.g. `'A'`), and DOOM rotation `0..=8`.
+/// Automatically resolves mirrored 8-char sprite lumps (e.g. `POSSA2A8` -> rot 8 sets `flip = true`)
+/// and falls back to rotation `0` (non-directional) or `1` when exact rotation is absent.
+pub fn AssetStore.find_sprite_frame(assets: AssetStore, prefix: str, frame: u8, rot: u8) -> Option<SpriteRef> {
+    let clamped_rot = if rot <= 8 { rot } else { 0 }
+    let key = make_sprite_key(prefix, frame, clamped_rot)
+    if assets.sprite_lookup.lookup(key) is .Some(sr) {
+        return .Some(sr)
+    }
+    if clamped_rot != 0 {
+        let key0 = make_sprite_key(prefix, frame, 0)
+        if assets.sprite_lookup.lookup(key0) is .Some(sr) {
+            return .Some(sr)
+        }
+    } else {
+        let key1 = make_sprite_key(prefix, frame, 1)
+        if assets.sprite_lookup.lookup(key1) is .Some(sr) {
+            return .Some(sr)
+        }
+    }
+    .None
+}
+
+pub fn AssetStore.find_patch(assets: AssetStore, name: str) -> Option<u64> {
+    if name.is_empty() {
+        return .None
+    }
+    if assets.patch_index.lookup(name) is .Some(id) {
+        return .Some(id)
+    }
+    assets.patch_index.lookup(to_upper_ascii(name))
+}
+
+pub fn AssetStore.sky_tex_for_map(assets: AssetStore, map_name: str) -> Option<u64> {
+    let upper = to_upper_ascii(map_name)
+    if upper.len() >= 2 && upper.byte(0) == 'E' {
+        let ep = upper.byte(1)
+        if ep == '1' {
+            if assets.tex_index.lookup("SKY1") is .Some(id) { return .Some(id) }
+        } else if ep == '2' {
+            if assets.tex_index.lookup("SKY2") is .Some(id) { return .Some(id) }
+        } else if ep == '3' {
+            if assets.tex_index.lookup("SKY3") is .Some(id) { return .Some(id) }
+        } else if ep == '4' {
+            if assets.tex_index.lookup("SKY4") is .Some(id) { return .Some(id) }
+        }
+    } else if upper.len() == 5 && upper.starts_with("MAP") {
+        let d1 = upper.byte(3)
+        let d2 = upper.byte(4)
+        if d1 >= '0' && d1 <= '9' && d2 >= '0' && d2 <= '9' {
+            let n = (d1 - '0').to_u64() * 10 + (d2 - '0').to_u64()
+            if n <= 11 {
+                if assets.tex_index.lookup("SKY1") is .Some(id) { return .Some(id) }
+            } else if n <= 20 {
+                if assets.tex_index.lookup("SKY2") is .Some(id) { return .Some(id) }
+            } else {
+                if assets.tex_index.lookup("SKY3") is .Some(id) { return .Some(id) }
+            }
+        }
+    }
+    assets.sky_tex
+}
+
+pub fn AssetStore.shade_color(assets: AssetStore, colormap_idx: u64, color: u8) -> u8 {
+    let cm = if colormap_idx < 34 { colormap_idx } else { 33 }
+    let idx = (cm << 8) | color.to_u64()
+    if idx < assets.colormaps.len() {
+        assets.colormaps[idx]
+    } else {
+        color
+    }
+}
+
+pub fn AssetStore.palette_rgb(assets: AssetStore, pal_idx: u64, color: u8) -> Rgb {
+    let ci = color.to_u64()
+    if pal_idx == 0 && ci < assets.palette.len() {
+        return assets.palette[ci]
+    }
+    if assets.palettes.is_empty() {
+        return Rgb { r: color, g: color, b: color }
+    }
+    let pi = if pal_idx < assets.palettes.len() { pal_idx } else { 0 }
+    if ci < assets.palettes[pi].len() {
+        assets.palettes[pi][ci]
+    } else {
+        Rgb { r: color, g: color, b: color }
+    }
+}
+
+/// Pre-resolves every sidedef wall texture and every sector floor/ceiling flat into flat integer IDs.
+/// Call once on map load so the renderer never hashes texture/flat names per column or per pixel.
+pub fn AssetStore.resolve_map(assets: AssetStore, map: MapData) -> MapAssets {
+    let sidedef_tex: Vec<SidedefTexIds> = Vec.with_capacity<SidedefTexIds>(map.sidedefs.len())
+    for sd in map.sidedefs {
+        let upper = match assets.find_texture(sd.upper_tex) {
+            .Some(id) => id.to_i32()
+            .None => -1
+        }
+        let lower = match assets.find_texture(sd.lower_tex) {
+            .Some(id) => id.to_i32()
+            .None => -1
+        }
+        let middle = match assets.find_texture(sd.middle_tex) {
+            .Some(id) => id.to_i32()
+            .None => -1
+        }
+        sidedef_tex.push(SidedefTexIds { upper, lower, middle })
+    }
+
+    let sector_flats: Vec<SectorFlatIds> = Vec.with_capacity<SectorFlatIds>(map.sectors.len())
+    for sec in map.sectors {
+        let floor_flat = match assets.find_flat(sec.floor_tex) {
+            .Some(id) => id.to_i32()
+            .None => -1
+        }
+        let ceiling_flat = match assets.find_flat(sec.ceiling_tex) {
+            .Some(id) => id.to_i32()
+            .None => -1
+        }
+        let is_sky_ceil = sec.ceiling_tex == "F_SKY1"
+        let is_sky_floor = sec.floor_tex == "F_SKY1"
+        sector_flats.push(SectorFlatIds {
+            floor_flat
+            ceiling_flat
+            is_sky_ceil
+            is_sky_floor
+        })
+    }
+
+    let sky_tex = match assets.sky_tex_for_map(map.name) {
+        .Some(id) => id.to_i32()
+        .None => -1
+    }
+
+    MapAssets { sidedef_tex, sector_flats, sky_tex }
+}
+
+/// Decodes a single DOOM column-post patch lump (supports both standard DOOM and DeePsea tall patches).
+pub fn decode_patch(w: WadFile, lump_idx: u64) -> Option<Patch> {
+    if lump_idx >= w.lumps.len() {
+        return .None
+    }
+    let (start, end) = w.lump_bytes_range(lump_idx)
+    decode_patch_bytes(w.bytes, start, end, move w.lumps[lump_idx].name.clone())
+}
+
+priv fn decode_patch_bytes(bytes: Vec<u8>, start: u64, end: u64, move name: str) -> Option<Patch> {
+    if end < start + 8 || end > bytes.len() {
+        return .None
+    }
+    let width = read_u16_le(bytes, start)
+    let height = read_u16_le(bytes, start + 2)
+    let left_offset = read_i16_le(bytes, start + 4)
+    let top_offset = read_i16_le(bytes, start + 6)
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return .None
+    }
+    if start + 8 + w * 4 > end {
+        return .None
+    }
+    let total = w * h
+    let pixels = Vec.filled<u8>(total, 0)
+    let opaque = Vec.filled<u8>(total, 0)
+    blit_patch_columns(bytes, start, end, w, h, 0, 0, mut pixels, mut opaque)
+    .Some(Patch {
+        name
+        width
+        height
+        left_offset
+        top_offset
+        pixels
+        opaque
+    })
+}
+
+/// Decodes DOOM column posts directly into a column-major destination buffer at `(origin_x, origin_y)`.
+/// Handles both standard DOOM posts and DeePsea tall patches (`topdelta <= prev_top` relative stepping)
+/// with full bounds protection and zero intermediate allocations.
+priv fn blit_patch_columns(
+    bytes: Vec<u8>,
+    start: u64,
+    end: u64,
+    dest_w: u64,
+    dest_h: u64,
+    origin_x: i64,
+    origin_y: i64,
+    mut pixels: Vec<u8>,
+    mut opaque: Vec<u8>
+) -> () {
+    if end < start + 8 || end > bytes.len() {
+        return
+    }
+    let pw = read_u16_le(bytes, start).to_u64()
+    let ph = read_u16_le(bytes, start + 2).to_u64()
+    if pw == 0 || ph == 0 || pw > 4096 || ph > 4096 {
+        return
+    }
+    if start + 8 + pw * 4 > end {
+        return
+    }
+    let dw_i = dest_w.to_i64()
+    let dh_i = dest_h.to_i64()
+
+    for col in 0..pw {
+        let tx = origin_x + col.to_i64()
+        if tx < 0 || tx >= dw_i {
+            continue
+        }
+        let col_off = read_u32_le(bytes, start + 8 + col * 4).to_u64()
+        let pos = start + col_off
+        if pos >= end {
+            continue
+        }
+        let dest_col_base = tx.to_u64() * dest_h
+        let prev_top: i64 = -1
+        let posts: u64 = 0
+        while pos < end && posts < 1024 {
+            let topdelta = bytes[pos]
+            if topdelta == 255 {
+                break
+            }
+            if pos + 3 >= end {
+                break
+            }
+            let length = bytes[pos + 1].to_u64()
+            let td_i = topdelta.to_i64()
+            // DeePsea tall patch rule: if topdelta <= prev_top, treat as relative delta
+            let row = if td_i <= prev_top { prev_top + td_i } else { td_i }
+            prev_top = row
+            let data_start = pos + 3
+            if data_start + length > end {
+                break
+            }
+            for j in 0..length {
+                let ty = origin_y + row + j.to_i64()
+                if ty >= 0 && ty < dh_i {
+                    let idx = dest_col_base + ty.to_u64()
+                    pixels[idx] = bytes[data_start + j]
+                    opaque[idx] = 1
+                }
+            }
+            pos = data_start + length + 1
+            posts += 1
+        }
+    }
+}
+
+priv fn load_palettes(w: WadFile, lump_map: Map<str, u64>) -> Vec<Vec<Rgb>> {
+    let .Some(idx) = lump_map.lookup("PLAYPAL") else {
+        return [default_palette()]
+    }
+    let (start, end) = w.lump_bytes_range(idx)
+    let size = end - start
+    if size < 768 {
+        return [default_palette()]
+    }
+    let count = size / 768
+    let capped = if count > 14 { 14 } else { count }
+    let out: Vec<Vec<Rgb>> = Vec.with_capacity<Vec<Rgb>>(capped)
+    for p in 0..capped {
+        let pal: Vec<Rgb> = Vec.with_capacity<Rgb>(256)
+        let pbase = start + p * 768
+        for i in 0..256 {
+            let off = pbase + i * 3
+            pal.push(Rgb {
+                r: w.bytes[off]
+                g: w.bytes[off + 1]
+                b: w.bytes[off + 2]
+            })
+        }
+        out.push(move pal)
+    }
+    out
+}
+
+priv fn identity_colormaps() -> Vec<u8> {
+    let out = Vec.filled<u8>(34 * 256, 0)
+    for row in 0..34 {
+        let base = row * 256
+        for c in 0..256 {
+            out[base + c] = c.to_u8()
+        }
+    }
+    out
+}
+
+priv fn load_colormaps(w: WadFile, lump_map: Map<str, u64>) -> (Vec<u8>, bool) {
+    let .Some(idx) = lump_map.lookup("COLORMAP") else {
+        return (identity_colormaps(), false)
+    }
+    let (start, end) = w.lump_bytes_range(idx)
+    let size = end - start
+    if size < 256 {
+        return (identity_colormaps(), false)
+    }
+    let out = identity_colormaps()
+    let copy_len = if size < 34 * 256 { size } else { 34 * 256 }
+    for i in 0..copy_len {
+        out[i] = w.bytes[start + i]
+    }
+    (out, true)
+}
+
+priv fn load_pnames(w: WadFile, lump_map: Map<str, u64>) -> Vec<str> {
+    let .Some(idx) = lump_map.lookup("PNAMES") else {
+        return []
+    }
+    let (start, end) = w.lump_bytes_range(idx)
+    if end < start + 4 {
+        return []
+    }
+    let raw_count = read_u32_le(w.bytes, start).to_u64()
+    let max_count = (end - start - 4) / 8
+    let count = if raw_count < max_count { raw_count } else { max_count }
+    let out: Vec<str> = Vec.with_capacity<str>(count)
+    for i in 0..count {
+        out.push(read_lump_name(w.bytes, start + 4 + i * 8))
+    }
+    out
+}
+
+priv fn load_texture_lump(
+    w: WadFile,
+    lump_idx: u64,
+    pnames: Vec<str>,
+    lump_map: Map<str, u64>,
+    mut textures: Vec<Texture>,
+    mut tex_index: Map<str, u64>
+) -> () {
+    let (start, end) = w.lump_bytes_range(lump_idx)
+    if end < start + 4 {
+        return
+    }
+    let num_tex = read_u32_le(w.bytes, start).to_u64()
+    if start + 4 + num_tex * 4 > end {
+        return
+    }
+
+    for i in 0..num_tex {
+        let rel_off = read_u32_le(w.bytes, start + 4 + i * 4).to_u64()
+        let base = start + rel_off
+        if base + 22 > end {
+            continue
+        }
+        let name = read_lump_name(w.bytes, base)
+        let width = read_u16_le(w.bytes, base + 12)
+        let height = read_u16_le(w.bytes, base + 14)
+        let patch_count = read_u16_le(w.bytes, base + 20).to_u64()
+        let tw = width.to_u64()
+        let th = height.to_u64()
+        if tw == 0 || th == 0 || tw > 4096 || th > 4096 {
+            continue
+        }
+        let total = tw * th
+        let pixels = Vec.filled<u8>(total, 0)
+        let opaque = Vec.filled<u8>(total, 0)
+
+        for p in 0..patch_count {
+            let p_off = base + 22 + p * 10
+            if p_off + 10 > end {
+                break
+            }
+            let origin_x = read_i16_le(w.bytes, p_off).to_i64()
+            let origin_y = read_i16_le(w.bytes, p_off + 2).to_i64()
+            let pname_idx = read_u16_le(w.bytes, p_off + 4).to_u64()
+            if pname_idx >= pnames.len() {
+                continue
+            }
+            if lump_map.lookup(pnames[pname_idx]) is .Some(plump) {
+                let (p_start, p_end) = w.lump_bytes_range(plump)
+                blit_patch_columns(w.bytes, p_start, p_end, tw, th, origin_x, origin_y, mut pixels, mut opaque)
+            }
+        }
+
+        let tex_id = textures.len()
+        tex_index.insert(name.clone(), tex_id)
+        textures.push(Texture {
+            name
+            width
+            height
+            pixels
+            opaque
+        })
+    }
+}
+
+priv fn load_flats(w: WadFile, mut flats: Vec<Flat>, mut flat_index: Map<str, u64>) -> () {
+    let in_flats = false
+    for i in 0..w.lumps.len() {
+        let name = w.lumps[i].name
+        if name == "F_START" || name == "FF_START" {
+            in_flats = true
+            continue
+        }
+        if name == "F_END" || name == "FF_END" {
+            in_flats = false
+            continue
+        }
+        if !in_flats {
+            continue
+        }
+        if w.lumps[i].size != 4096 {
+            continue
+        }
+        let (start, end) = w.lump_bytes_range(i)
+        if end - start != 4096 {
+            continue
+        }
+        let pixels = Vec.filled<u8>(4096, 0)
+        for j in 0..4096 {
+            pixels[j] = w.bytes[start + j]
+        }
+        let id = flats.len()
+        flat_index.insert(name.clone(), id)
+        flats.push(Flat { name: name.clone(), pixels })
+    }
+}
+
+priv fn load_sprites(
+    w: WadFile,
+    mut sprites: Vec<Patch>,
+    mut sprite_index: Map<str, u64>,
+    mut sprite_lookup: Map<str, SpriteRef>
+) -> () {
+    let in_sprites = false
+    for i in 0..w.lumps.len() {
+        let name = w.lumps[i].name
+        if name == "S_START" || name == "SS_START" {
+            in_sprites = true
+            continue
+        }
+        if name == "S_END" || name == "SS_END" {
+            in_sprites = false
+            continue
+        }
+        if !in_sprites || w.lumps[i].size < 8 {
+            continue
+        }
+        if decode_patch(w, i) is .Some(patch) {
+            let id = sprites.len()
+            sprite_index.insert(name.clone(), id)
+            register_sprite_rotations(name, id, mut sprite_lookup)
+            sprites.push(move patch)
+        }
+    }
+}
+
+priv fn register_sprite_rotations(name: str, id: u64, mut sprite_lookup: Map<str, SpriteRef>) -> () {
+    if name.len() < 6 {
+        return
+    }
+    let rot1 = name.byte(5)
+    if rot1 >= '0' && rot1 <= '8' {
+        let key1 = make_sprite_key_from_bytes(name, name.byte(4), rot1)
+        sprite_lookup.insert(key1, SpriteRef { id, flip: false })
+    }
+    // 8-character mirrored rotation pair (e.g. POSSA2A8 -> POSSA2 normal, POSSA8 flipped)
+    if name.len() >= 8 {
+        let rot2 = name.byte(7)
+        if rot2 >= '0' && rot2 <= '8' {
+            let key2 = make_sprite_key_from_bytes(name, name.byte(6), rot2)
+            sprite_lookup.insert(key2, SpriteRef { id, flip: true })
+        }
+    }
+}
+
+priv fn make_sprite_key_from_bytes(prefix: str, frame: u8, rot_byte: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(6)
+    for i in 0..4 {
+        out.push_byte(to_upper_byte(prefix.byte(i)))
+    }
+    out.push_byte(to_upper_byte(frame))
+    out.push_byte(rot_byte)
+    out.to_str() ?? ""
+}
+
+priv fn make_sprite_key(prefix: str, frame: u8, rot: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(6)
+    let n = if prefix.len() < 4 { prefix.len() } else { 4 }
+    for i in 0..n {
+        out.push_byte(to_upper_byte(prefix.byte(i)))
+    }
+    out.push_byte(to_upper_byte(frame))
+    out.push_byte('0' + rot)
+    out.to_str() ?? ""
+}
+
+priv fn is_hud_patch_name(name: str) -> bool {
+    name == "STBAR"
+        || name == "STARMS"
+        || name == "TITLEPIC"
+        || name == "M_DOOM"
+        || name.starts_with("STT")
+        || name.starts_with("STKEYS")
+        || name.starts_with("STF")
+        || name.starts_with("STYSNUM")
+        || name.starts_with("STGNUM")
+        || name.starts_with("STCFN")
+        || name.starts_with("BRDR_")
+}
+
+priv fn load_hud_patches(w: WadFile, mut patches: Vec<Patch>, mut patch_index: Map<str, u64>) -> () {
+    for i in 0..w.lumps.len() {
+        let name = w.lumps[i].name
+        if w.lumps[i].size < 8 || !is_hud_patch_name(name) {
+            continue
+        }
+        if decode_patch(w, i) is .Some(patch) {
+            let id = patches.len()
+            patch_index.insert(name.clone(), id)
+            patches.push(move patch)
+        }
+    }
+}
+
+priv fn resolve_default_sky(tex_index: Map<str, u64>) -> Option<u64> {
+    if tex_index.lookup("SKY1") is .Some(id) { return .Some(id) }
+    if tex_index.lookup("SKY2") is .Some(id) { return .Some(id) }
+    if tex_index.lookup("SKY3") is .Some(id) { return .Some(id) }
+    if tex_index.lookup("SKY4") is .Some(id) { return .Some(id) }
+    .None
+}
