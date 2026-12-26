@@ -532,12 +532,32 @@
       loadWad(null, 'demo.wad');
     }
 
-    // Controls state: held keys + edge-queued taps so quick presses never drop between 35Hz tics
+    // Controls state:
+    // - `keys`: currently held physical keys
+    // - `queuedActionBits`: ONLY edge-triggered non-movement actions (USE/FIRE/WEAPON_1..4)
+    //   so rapid movement reversals (D -> A inside one 35Hz tic) NEVER carry stale opposing bits!
+    // - SOCD last-key-wins tracking for W/S, A/D, Left/Right so overlapping counter-strafing
+    //   immediately reverses direction instead of cancelling out while old momentum carries you.
+    const ACTION_MASK = INPUT.USE | INPUT.FIRE | INPUT.WEAPON_1 | INPUT.WEAPON_2 | INPUT.WEAPON_3 | INPUT.WEAPON_4;
     const keys = new Set();
     let mouseDown = false;
-    let queuedBits = 0;
+    let queuedActionBits = 0;
     let pendingMouseX = 0;
+    let ignoreMouseUntil = 0;
+    let lastFwdBit = 0;
+    let lastStrafeBit = 0;
+    let lastTurnBit = 0;
     const MOUSE_SENS_MRAD_PER_PX = 2.6;
+
+    function clearAllInputs() {
+      keys.clear();
+      mouseDown = false;
+      queuedActionBits = 0;
+      pendingMouseX = 0;
+      lastFwdBit = 0;
+      lastStrafeBit = 0;
+      lastTurnBit = 0;
+    }
 
     const PREVENT_CODES = new Set([
       'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space',
@@ -576,6 +596,11 @@
     }
 
     window.addEventListener('keydown', (e) => {
+      // Never stick movement keys when macOS Command/Option shortcuts are used
+      if (e.metaKey || e.altKey) {
+        clearAllInputs();
+        return;
+      }
       unlockAudio();
       if (PREVENT_CODES.has(e.code)) e.preventDefault();
       if (e.code === 'KeyM' && !e.repeat) {
@@ -594,19 +619,26 @@
       }
       keys.add(e.code);
       const bit = codeToBit(e.code);
-      if (bit) queuedBits |= bit;
+      if (bit) {
+        if (bit & ACTION_MASK) queuedActionBits |= (bit & ACTION_MASK);
+        if (!e.repeat) {
+          if (bit === INPUT.FORWARD || bit === INPUT.BACK) lastFwdBit = bit;
+          if (bit === INPUT.STRAFE_LEFT || bit === INPUT.STRAFE_RIGHT) lastStrafeBit = bit;
+          if (bit === INPUT.TURN_LEFT || bit === INPUT.TURN_RIGHT) lastTurnBit = bit;
+        }
+      }
     });
 
     window.addEventListener('keyup', (e) => {
+      if (e.key === 'Meta' || e.key === 'Alt') {
+        clearAllInputs();
+        return;
+      }
       keys.delete(e.code);
     });
 
-    window.addEventListener('blur', () => {
-      keys.clear();
-      mouseDown = false;
-      queuedBits = 0;
-      pendingMouseX = 0;
-    });
+    window.addEventListener('blur', clearAllInputs);
+    document.addEventListener('fullscreenchange', clearAllInputs);
 
     // Pointer-lock mouse look & fire
     canvas.addEventListener('click', () => {
@@ -622,12 +654,19 @@
         ? 'Mouse Look ACTIVE (ESC releases)'
         : 'Click canvas for Mouse Look (ESC releases)';
       lockPill.classList.toggle('locked', locked);
+      // Guard against macOS browser pointer-lock warp spikes & dropped keyups on lock exit
+      pendingMouseX = 0;
+      ignoreMouseUntil = performance.now() + 60;
+      if (!locked) clearAllInputs();
     });
 
     document.addEventListener('mousemove', (e) => {
-      if (document.pointerLockElement === canvas) {
-        pendingMouseX += e.movementX || 0;
-      }
+      if (document.pointerLockElement !== canvas) return;
+      if (performance.now() < ignoreMouseUntil) return;
+      const mx = e.movementX || 0;
+      // Reject macOS Chrome/Safari bogus pointer-lock jump spikes (>350px in one event)
+      if (Math.abs(mx) > 350) return;
+      pendingMouseX += mx;
     });
 
     window.addEventListener('mousedown', (e) => {
@@ -635,7 +674,7 @@
       unlockAudio();
       if (document.pointerLockElement === canvas || e.target === canvas) {
         mouseDown = true;
-        queuedBits |= INPUT.FIRE;
+        queuedActionBits |= INPUT.FIRE;
       }
     });
 
@@ -794,19 +833,33 @@
     }
 
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && uncapped) {
+      if (document.hidden) {
+        clearAllInputs();
+      } else if (uncapped) {
         loopToken++;
         scheduleNext(loopToken);
       }
     });
 
     function buildInputMask() {
-      let mask = queuedBits;
-      queuedBits = 0;
+      let mask = queuedActionBits;
+      queuedActionBits = 0;
       for (const code of keys) {
         mask |= codeToBit(code);
       }
       if (mouseDown) mask |= INPUT.FIRE;
+
+      // SOCD last-key-wins resolution: if both opposing directions overlap briefly
+      // (e.g. pressing A right before D releases), honor the newly pressed direction.
+      if ((mask & INPUT.FORWARD) && (mask & INPUT.BACK) && lastFwdBit) {
+        mask = (mask & ~(INPUT.FORWARD | INPUT.BACK)) | lastFwdBit;
+      }
+      if ((mask & INPUT.STRAFE_LEFT) && (mask & INPUT.STRAFE_RIGHT) && lastStrafeBit) {
+        mask = (mask & ~(INPUT.STRAFE_LEFT | INPUT.STRAFE_RIGHT)) | lastStrafeBit;
+      }
+      if ((mask & INPUT.TURN_LEFT) && (mask & INPUT.TURN_RIGHT) && lastTurnBit) {
+        mask = (mask & ~(INPUT.TURN_LEFT | INPUT.TURN_RIGHT)) | lastTurnBit;
+      }
       return mask >>> 0;
     }
 
