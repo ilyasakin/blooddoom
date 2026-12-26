@@ -1,0 +1,509 @@
+namespace blooddoom
+
+pub const NF_SUBSECTOR: u16 = 32768
+pub const NF_SUBSECTOR_MASK: u16 = 32767
+
+/// Returns 0 if (x, y) is on the right (front) side of the BSP partition line,
+/// or 1 if on the left (back) side — matching classic DOOM `R_PointOnSide`.
+pub fn point_on_node_side(node: BspNode, x: f64, y: f64) -> u8 {
+    let dx = x - node.x.to_f64()
+    let dy = y - node.y.to_f64()
+    let left = node.dy.to_f64() * dx
+    let right = dy * node.dx.to_f64()
+    if right < left { 0 } else { 1 }
+}
+
+/// Walks `map.nodes` from root `nodes.len() - 1` down to the leaf subsector containing `(x, y)`.
+pub fn point_to_subsector(map: MapData, x: f64, y: f64) -> Option<u64> {
+    if map.nodes.is_empty() {
+        if !map.ssectors.is_empty() {
+            return .Some(0)
+        }
+        return .None
+    }
+    let node_id: u16 = (map.nodes.len() - 1).to_u16()
+    for _ in 0..4096 {
+        if (node_id & NF_SUBSECTOR) != 0 {
+            let ss = (node_id & NF_SUBSECTOR_MASK).to_u64()
+            if ss < map.ssectors.len() {
+                return .Some(ss)
+            }
+            return .None
+        }
+        let idx = node_id.to_u64()
+        if idx >= map.nodes.len() {
+            return .None
+        }
+        let node = map.nodes[idx]
+        let side = point_on_node_side(node, x, y)
+        node_id = if side == 0 { node.right_child } else { node.left_child }
+    }
+    .None
+}
+
+/// Resolves the sector index owning a subsector via its segs -> linedef -> sidedef -> sector.
+pub fn subsector_sector(map: MapData, ssec_idx: u64) -> Option<u64> {
+    if ssec_idx >= map.ssectors.len() {
+        return .None
+    }
+    let ss = map.ssectors[ssec_idx]
+    let count = ss.seg_count.to_u64()
+    let first = ss.first_seg.to_u64()
+    for k in 0..count {
+        let seg_idx = first + k
+        if seg_idx >= map.segs.len() {
+            break
+        }
+        let seg = map.segs[seg_idx]
+        let ld_idx = seg.linedef.to_u64()
+        if ld_idx >= map.linedefs.len() {
+            continue
+        }
+        let ld = map.linedefs[ld_idx]
+        let sd_idx = if seg.direction == 0 { ld.right_sidedef } else { ld.left_sidedef }
+        if sd_idx != 65535 && sd_idx.to_u64() < map.sidedefs.len() {
+            let sec = map.sidedefs[sd_idx.to_u64()].sector.to_u64()
+            if sec < map.sectors.len() {
+                return .Some(sec)
+            }
+        }
+    }
+    .None
+}
+
+/// Finds the sector containing `(x, y)` via BSP subsector lookup, with a geometric
+/// fallback if the map has no `NODES`/`SSECTORS`.
+pub fn sector_at(map: MapData, x: f64, y: f64) -> Option<u64> {
+    if point_to_subsector(map, x, y) is .Some(ss) {
+        if subsector_sector(map, ss) is .Some(sec) {
+            return .Some(sec)
+        }
+    }
+    // Geometric fallback when nodes/ssectors are absent: nearest ray-hit linedef side
+    let rdx: f64 = 1.0
+    let rdy: f64 = 0.000137
+    let best_t: f64 = 1000000000.0
+    let best_sec: Option<u64> = .None
+    for ld in map.linedefs {
+        let v1_idx = ld.v1.to_u64()
+        let v2_idx = ld.v2.to_u64()
+        if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
+            continue
+        }
+        let x1 = map.vertices[v1_idx].x.to_f64()
+        let y1 = map.vertices[v1_idx].y.to_f64()
+        let x2 = map.vertices[v2_idx].x.to_f64()
+        let y2 = map.vertices[v2_idx].y.to_f64()
+        let sx = x2 - x1
+        let sy = y2 - y1
+        let denom = rdx * sy - rdy * sx
+        if abs_f64(denom) < 0.000001 {
+            continue
+        }
+        let qpx = x1 - x
+        let qpy = y1 - y
+        let t = (qpx * sy - qpy * sx) / denom
+        let u = (qpx * rdy - qpy * rdx) / denom
+        if t > 0.0 && t < best_t && u >= 0.0 && u <= 1.0 {
+            best_t = t
+            // Side of linedef v1 -> v2 containing (x, y)
+            let cross = sy * (x - x1) - (y - y1) * sx
+            let sd_idx = if cross > 0.0 { ld.right_sidedef } else { ld.left_sidedef }
+            let resolved_sd = if sd_idx != 65535 { sd_idx } else { ld.right_sidedef }
+            if resolved_sd != 65535 && resolved_sd.to_u64() < map.sidedefs.len() {
+                let sec = map.sidedefs[resolved_sd.to_u64()].sector.to_u64()
+                if sec < map.sectors.len() {
+                    best_sec = .Some(sec)
+                }
+            }
+        }
+    }
+    if best_sec is .Some(sec) {
+        return .Some(sec)
+    }
+    if !map.sectors.is_empty() {
+        return .Some(0)
+    }
+    .None
+}
+
+/// Conservative Separating-Axis frustum check for a BSP node bounding box.
+/// Guaranteed zero false negatives.
+pub fn bsp_bbox_visible(
+    top: i16,
+    bot: i16,
+    left: i16,
+    right: i16,
+    px: f64,
+    py: f64,
+    fwd_x: f64,
+    fwd_y: f64,
+    right_x: f64,
+    right_y: f64,
+    half_fov_tan: f64
+) -> bool {
+    let lx = left.to_f64()
+    let rx = right.to_f64()
+    let by = bot.to_f64()
+    let ty = top.to_f64()
+
+    // Player inside or touching bounding box -> always visible
+    if px >= lx - 1.0 && px <= rx + 1.0 && py >= by - 1.0 && py <= ty + 1.0 {
+        return true
+    }
+
+    // Transform all 4 corners to camera space (cx = right, cz = forward)
+    let d0x = lx - px
+    let d0y = by - py
+    let c0z = d0x * fwd_x + d0y * fwd_y
+    let c0x = d0x * right_x + d0y * right_y
+
+    let d1x = rx - px
+    let d1y = by - py
+    let c1z = d1x * fwd_x + d1y * fwd_y
+    let c1x = d1x * right_x + d1y * right_y
+
+    let d2x = rx - px
+    let d2y = ty - py
+    let c2z = d2x * fwd_x + d2y * fwd_y
+    let c2x = d2x * right_x + d2y * right_y
+
+    let d3x = lx - px
+    let d3y = ty - py
+    let c3z = d3x * fwd_x + d3y * fwd_y
+    let c3x = d3x * right_x + d3y * right_y
+
+    // Behind near plane
+    if c0z < 0.5 && c1z < 0.5 && c2z < 0.5 && c3z < 0.5 {
+        return false
+    }
+    // Completely outside left frustum plane (cx + cz * tan < 0)
+    if c0x + c0z * half_fov_tan < 0.0 && c1x + c1z * half_fov_tan < 0.0 && c2x + c2z * half_fov_tan < 0.0 && c3x + c3z * half_fov_tan < 0.0 {
+        return false
+    }
+    // Completely outside right frustum plane (cz * tan - cx < 0)
+    if c0z * half_fov_tan - c0x < 0.0 && c1z * half_fov_tan - c1x < 0.0 && c2z * half_fov_tan - c2x < 0.0 && c3z * half_fov_tan - c3x < 0.0 {
+        return false
+    }
+    true
+}
+
+/// Checks if a BSP bounding box is both frustum-visible AND has at least one unoccluded
+/// screen column in `solid_col[0..320]`.
+pub fn bsp_bbox_potentially_visible(
+    top: i16,
+    bot: i16,
+    left: i16,
+    right: i16,
+    px: f64,
+    py: f64,
+    fwd_x: f64,
+    fwd_y: f64,
+    right_x: f64,
+    right_y: f64,
+    solid_col: Vec<u8>
+) -> bool {
+    let lx = left.to_f64()
+    let rx = right.to_f64()
+    let by = bot.to_f64()
+    let ty = top.to_f64()
+
+    if px >= lx - 1.0 && px <= rx + 1.0 && py >= by - 1.0 && py <= ty + 1.0 {
+        return true
+    }
+
+    let d0x = lx - px
+    let d0y = by - py
+    let c0z = d0x * fwd_x + d0y * fwd_y
+    let c0x = d0x * right_x + d0y * right_y
+
+    let d1x = rx - px
+    let d1y = by - py
+    let c1z = d1x * fwd_x + d1y * fwd_y
+    let c1x = d1x * right_x + d1y * right_y
+
+    let d2x = rx - px
+    let d2y = ty - py
+    let c2z = d2x * fwd_x + d2y * fwd_y
+    let c2x = d2x * right_x + d2y * right_y
+
+    let d3x = lx - px
+    let d3y = ty - py
+    let c3z = d3x * fwd_x + d3y * fwd_y
+    let c3x = d3x * right_x + d3y * right_y
+
+    if c0z < 0.5 && c1z < 0.5 && c2z < 0.5 && c3z < 0.5 {
+        return false
+    }
+    if c0x + c0z < 0.0 && c1x + c1z < 0.0 && c2x + c2z < 0.0 && c3x + c3z < 0.0 {
+        return false
+    }
+    if c0z - c0x < 0.0 && c1z - c1x < 0.0 && c2z - c2x < 0.0 && c3z - c3x < 0.0 {
+        return false
+    }
+
+    // If all 4 corners are in front of near plane, test projected screen span against solid_col
+    if c0z >= 1.0 && c1z >= 1.0 && c2z >= 1.0 && c3z >= 1.0 {
+        let sx0 = 160.0 + (c0x * 160.0) / c0z
+        let sx1 = 160.0 + (c1x * 160.0) / c1z
+        let sx2 = 160.0 + (c2x * 160.0) / c2z
+        let sx3 = 160.0 + (c3x * 160.0) / c3z
+        let min_sx = min_f64(min_f64(sx0, sx1), min_f64(sx2, sx3))
+        let max_sx = max_f64(max_f64(sx0, sx1), max_f64(sx2, sx3))
+        let col0 = clamp_i64(floor_i64(min_sx) - 1, 0, SCREEN_W.to_i64()).to_u64()
+        let col1 = clamp_i64(ceil_i64(max_sx) + 1, 0, SCREEN_W.to_i64()).to_u64()
+        for col in col0..col1 {
+            if col < solid_col.len() && solid_col[col] == 0 {
+                return true
+            }
+        }
+        return false
+    }
+    true
+}
+
+/// Iterative front-to-back BSP traversal collecting frustum-visible subsectors into `out_ssectors`.
+pub fn traverse_bsp_order(
+    map: MapData,
+    px: f64,
+    py: f64,
+    cos_a: f64,
+    sin_a: f64,
+    mut out_ssectors: Vec<u64>
+) -> () {
+    out_ssectors.clear()
+    if map.nodes.is_empty() {
+        for i in 0..map.ssectors.len() {
+            out_ssectors.push(i)
+        }
+        return
+    }
+    let right_x = sin_a
+    let right_y = -cos_a
+    let stack: Vec<u16> = Vec.with_capacity<u16>(128)
+    stack.push((map.nodes.len() - 1).to_u16())
+
+    while !stack.is_empty() {
+        let node_id = stack.pop() catch { NotFound { .. } => break }
+        if (node_id & NF_SUBSECTOR) != 0 {
+            let ss = (node_id & NF_SUBSECTOR_MASK).to_u64()
+            if ss < map.ssectors.len() {
+                out_ssectors.push(ss)
+            }
+            continue
+        }
+        let idx = node_id.to_u64()
+        if idx >= map.nodes.len() {
+            continue
+        }
+        let node = map.nodes[idx]
+        let side = point_on_node_side(node, px, py)
+        if side == 0 {
+            // Near = right, Far = left; push far first so near pops first
+            if bsp_bbox_visible(node.l_top, node.l_bot, node.l_left, node.l_right, px, py, cos_a, sin_a, right_x, right_y, 1.0) {
+                stack.push(node.left_child)
+            }
+            stack.push(node.right_child)
+        } else {
+            // Near = left, Far = right
+            if bsp_bbox_visible(node.r_top, node.r_bot, node.r_left, node.r_right, px, py, cos_a, sin_a, right_x, right_y, 1.0) {
+                stack.push(node.right_child)
+            }
+            stack.push(node.left_child)
+        }
+    }
+}
+
+/// Returns true if `(x1, y1)` has unobstructed line of sight to `(x2, y2)` using static sector heights.
+pub fn line_of_sight(map: MapData, x1: f64, y1: f64, x2: f64, y2: f64) -> bool {
+    let empty_heights = SectorHeights { floors: [], ceils: [] }
+    line_of_sight_inner(map, empty_heights, false, x1, y1, x2, y2)
+}
+
+/// Returns true if `(x1, y1)` has unobstructed line of sight to `(x2, y2)`,
+/// respecting dynamic door/lift `SectorHeights`.
+pub fn line_of_sight_with_heights(
+    map: MapData,
+    heights: SectorHeights,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64
+) -> bool {
+    line_of_sight_inner(map, heights, true, x1, y1, x2, y2)
+}
+
+priv fn line_of_sight_inner(
+    map: MapData,
+    heights: SectorHeights,
+    use_heights: bool,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64
+) -> bool {
+    let rdx = x2 - x1
+    let rdy = y2 - y1
+    let min_x = min_f64(x1, x2)
+    let max_x = max_f64(x1, x2)
+    let min_y = min_f64(y1, y2)
+    let max_y = max_f64(y1, y2)
+
+    for ld in map.linedefs {
+        let v1_idx = ld.v1.to_u64()
+        let v2_idx = ld.v2.to_u64()
+        if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
+            continue
+        }
+        let lx1 = map.vertices[v1_idx].x.to_f64()
+        let ly1 = map.vertices[v1_idx].y.to_f64()
+        let lx2 = map.vertices[v2_idx].x.to_f64()
+        let ly2 = map.vertices[v2_idx].y.to_f64()
+
+        if max_f64(lx1, lx2) < min_x || min_f64(lx1, lx2) > max_x || max_f64(ly1, ly2) < min_y || min_f64(ly1, ly2) > max_y {
+            continue
+        }
+
+        let sx = lx2 - lx1
+        let sy = ly2 - ly1
+        let denom = rdx * sy - rdy * sx
+        if abs_f64(denom) < 0.000001 {
+            continue
+        }
+        let qpx = lx1 - x1
+        let qpy = ly1 - y1
+        let t = (qpx * sy - qpy * sx) / denom
+        let u = (qpx * rdy - qpy * rdx) / denom
+        if t <= 0.0001 || t >= 0.9999 || u < 0.0 || u > 1.0 {
+            continue
+        }
+
+        // 1-sided wall always blocks LOS
+        let is_two_sided = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
+        if !is_two_sided {
+            return false
+        }
+        if ld.right_sidedef == 65535 || ld.right_sidedef.to_u64() >= map.sidedefs.len() {
+            return false
+        }
+        let f_sec = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_u64()
+        let b_sec = map.sidedefs[ld.left_sidedef.to_u64()].sector.to_u64()
+        let f_fl = sector_floor_h(map, heights, use_heights, f_sec)
+        let f_cl = sector_ceil_h(map, heights, use_heights, f_sec)
+        let b_fl = sector_floor_h(map, heights, use_heights, b_sec)
+        let b_cl = sector_ceil_h(map, heights, use_heights, b_sec)
+        let open_top = min_f64(f_cl, b_cl)
+        let open_bot = max_f64(f_fl, b_fl)
+        if open_top <= open_bot {
+            return false
+        }
+    }
+    true
+}
+
+/// Casts a hitscan ray from `(x, y)` along `angle` and returns the distance to the nearest
+/// blocking wall (clamped to `max_dist`), using static sector heights.
+pub fn hitscan_wall_dist(map: MapData, x: f64, y: f64, angle: f64, max_dist: f64) -> f64 {
+    let empty_heights = SectorHeights { floors: [], ceils: [] }
+    hitscan_wall_dist_inner(map, empty_heights, false, x, y, 0.0, false, angle, max_dist)
+}
+
+/// Casts a hitscan ray from `(x, y, z)` along `angle` respecting dynamic door/lift `SectorHeights`
+/// and vertical opening checks (`z < open_bot` or `z > open_top` hits lower/upper wall).
+pub fn hitscan_wall_dist_with_heights(
+    map: MapData,
+    heights: SectorHeights,
+    x: f64,
+    y: f64,
+    z: f64,
+    angle: f64,
+    max_dist: f64
+) -> f64 {
+    hitscan_wall_dist_inner(map, heights, true, x, y, z, true, angle, max_dist)
+}
+
+priv fn hitscan_wall_dist_inner(
+    map: MapData,
+    heights: SectorHeights,
+    use_heights: bool,
+    x: f64,
+    y: f64,
+    z: f64,
+    check_z: bool,
+    angle: f64,
+    max_dist: f64
+) -> f64 {
+    let rdx = det_cos(angle)
+    let rdy = det_sin(angle)
+    let best = max_dist
+
+    for ld in map.linedefs {
+        let v1_idx = ld.v1.to_u64()
+        let v2_idx = ld.v2.to_u64()
+        if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
+            continue
+        }
+        let lx1 = map.vertices[v1_idx].x.to_f64()
+        let ly1 = map.vertices[v1_idx].y.to_f64()
+        let lx2 = map.vertices[v2_idx].x.to_f64()
+        let ly2 = map.vertices[v2_idx].y.to_f64()
+
+        let sx = lx2 - lx1
+        let sy = ly2 - ly1
+        let denom = rdx * sy - rdy * sx
+        if abs_f64(denom) < 0.000001 {
+            continue
+        }
+        let qpx = lx1 - x
+        let qpy = ly1 - y
+        let t = (qpx * sy - qpy * sx) / denom
+        let u = (qpx * rdy - qpy * rdx) / denom
+        if t <= 0.01 || t >= best || u < 0.0 || u > 1.0 {
+            continue
+        }
+
+        let is_two_sided = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
+        if !is_two_sided {
+            best = t
+            continue
+        }
+        if ld.right_sidedef == 65535 || ld.right_sidedef.to_u64() >= map.sidedefs.len() {
+            best = t
+            continue
+        }
+        let f_sec = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_u64()
+        let b_sec = map.sidedefs[ld.left_sidedef.to_u64()].sector.to_u64()
+        let f_fl = sector_floor_h(map, heights, use_heights, f_sec)
+        let f_cl = sector_ceil_h(map, heights, use_heights, f_sec)
+        let b_fl = sector_floor_h(map, heights, use_heights, b_sec)
+        let b_cl = sector_ceil_h(map, heights, use_heights, b_sec)
+        let open_top = min_f64(f_cl, b_cl)
+        let open_bot = max_f64(f_fl, b_fl)
+        if open_top <= open_bot {
+            best = t
+        } else if check_z && (z < open_bot || z > open_top) {
+            best = t
+        }
+    }
+    best
+}
+
+priv fn sector_floor_h(map: MapData, heights: SectorHeights, use_heights: bool, sec: u64) -> f64 {
+    if use_heights && sec < heights.floors.len() {
+        return heights.floors[sec]
+    }
+    if sec < map.sectors.len() {
+        return map.sectors[sec].floor_height.to_f64()
+    }
+    0.0
+}
+
+priv fn sector_ceil_h(map: MapData, heights: SectorHeights, use_heights: bool, sec: u64) -> f64 {
+    if use_heights && sec < heights.ceils.len() {
+        return heights.ceils[sec]
+    }
+    if sec < map.sectors.len() {
+        return map.sectors[sec].ceiling_height.to_f64()
+    }
+    128.0
+}
