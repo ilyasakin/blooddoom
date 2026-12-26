@@ -3,5 +3,6 @@ dist/
 assets/*.wad
 web/*.wad
 web/assets/*.wad
+web/*.wasm
 *.ppm
 .DS_Store
