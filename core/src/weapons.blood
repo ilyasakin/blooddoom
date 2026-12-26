@@ -64,10 +64,15 @@ pub fn step_weapons(map: MapData, mut player: Player, mut game: GameState, input
     else if (input_mask & INPUT_WEAPON_3) != 0 { requested = WEAPON_SHOTGUN }
     else if (input_mask & INPUT_WEAPON_4) != 0 { requested = WEAPON_CHAINGUN }
 
-    if requested != 0 && requested != game.weapon.current {
-        let bit: u8 = 1 << requested
-        if (player.weapons_owned & bit) != 0 {
-            game.weapon.pending = requested
+    if requested != 0 {
+        if requested == game.weapon.current {
+            // Re-selecting current weapon cancels any pending switch
+            game.weapon.pending = 0
+        } else {
+            let bit: u8 = 1 << requested
+            if (player.weapons_owned & bit) != 0 && has_weapon_ammo(player, requested) {
+                game.weapon.pending = requested
+            }
         }
     }
 
@@ -77,7 +82,11 @@ pub fn step_weapons(map: MapData, mut player: Player, mut game: GameState, input
     }
     if game.weapon.fire_timer > 0 {
         game.weapon.fire_timer -= 1
-        update_weapon_anim_frame(mut game.weapon)
+        if game.weapon.fire_timer > 0 {
+            update_weapon_anim_frame(mut game.weapon)
+        } else {
+            game.weapon.anim_frame = 0
+        }
     } else {
         game.weapon.anim_frame = 0
     }
@@ -88,6 +97,7 @@ pub fn step_weapons(map: MapData, mut player: Player, mut game: GameState, input
         if game.weapon.raise_offset >= 48.0 {
             game.weapon.current = game.weapon.pending
             game.weapon.pending = 0
+            player.ammo = weapon_ammo(player, game.weapon.current)
         }
         return
     }

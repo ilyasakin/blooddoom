@@ -524,6 +524,511 @@ test "step_ex_norender render_interp and status_json_fast are fast and exact" {
     assert e_fast.ticks == t0
 }
 
+test "mouse look has zero tic-boundary snap-back while keyboard turn still interpolates" {
+    let eng = Engine.from_demo()?
+    let a0 = eng.player.angle
+
+    // Preview +100 mrad mouse look right before the 35Hz tic boundary (alpha=0.99)
+    eng.render_interp(0.99, 100)
+    let h_pre_tic = eng.frame_hash()
+
+    // 35Hz tic commits the same +100 mrad mouse look; next frame wraps alpha back to 0.01 with extra_yaw=0
+    eng.step_ex_norender(0, 100)
+    assert abs_f64(wrap_angle(eng.player.angle - (a0 + 0.1))) < 0.0001
+    assert abs_f64(wrap_angle(eng.player.prev_angle - eng.player.angle)) < 0.0001
+    eng.render_interp(0.01, 0)
+    let h_post_tic = eng.frame_hash()
+    assert h_post_tic == h_pre_tic
+
+    // Keyboard turning (turn_mrad == 0) still interpolates smoothly across prev_angle -> angle
+    let kb = Engine.from_demo()?
+    kb.step_ex_norender(INPUT_TURN_LEFT, 0)
+    assert abs_f64(wrap_angle(kb.player.angle - kb.player.prev_angle)) > 0.05
+    kb.render_interp(0.0, 0)
+    let h_kb0 = kb.frame_hash()
+    kb.render_interp(0.5, 0)
+    let h_kb_mid = kb.frame_hash()
+    kb.render_interp(1.0, 0)
+    let h_kb1 = kb.frame_hash()
+    assert h_kb_mid != h_kb0
+    assert h_kb_mid != h_kb1
+
+    // Dead player ignores extra_yaw_mrad so mouse movement never jitters dead camera
+    damage_player(mut kb.player, mut kb.game, 500)
+    kb.render_interp(0.5, 0)
+    let h_dead0 = kb.frame_hash()
+    kb.render_interp(0.5, 250)
+    let h_dead_yaw = kb.frame_hash()
+    assert h_dead0 == h_dead_yaw
+}
+
+test "map exit and death respawn reset prev pose so render_interp never snaps" {
+    let eng = Engine.from_wad_bytes(build_lift_exit_test_wad())?
+    // Move and turn away from spawn before exiting E1M1 -> E1M2
+    for _ in 0..5 {
+        eng.step_ex_norender(INPUT_BACK | INPUT_TURN_RIGHT, 0)
+    }
+    eng.player.x = 0.0
+    eng.player.y = 0.0
+    eng.player.angle = 0.0
+    eng.step_ex_norender(INPUT_USE, 0)
+    assert eng.map.name == "E1M2"
+    assert eng.player.prev_x == eng.player.x
+    assert eng.player.prev_y == eng.player.y
+    assert eng.player.prev_z == eng.player.z
+    assert eng.player.prev_view_z == eng.player.view_z
+    assert eng.player.prev_angle == eng.player.angle
+    eng.render_interp(0.01, 0)
+    let h_early = eng.frame_hash()
+    eng.render_interp(1.0, 0)
+    let h_exact = eng.frame_hash()
+    assert h_early == h_exact
+
+    // Die far from spawn, respawn, and verify prev_* == cur_* with zero fly-across glitch
+    eng.player.x = -80.0
+    eng.player.y = -80.0
+    eng.player.angle = PI
+    damage_player(mut eng.player, mut eng.game, 500)
+    for _ in 0..20 {
+        eng.step_ex_norender(0, 0)
+    }
+    eng.step_ex_norender(INPUT_USE, 0)
+    assert eng.player.alive
+    assert eng.player.prev_x == eng.player.x
+    assert eng.player.prev_y == eng.player.y
+    assert eng.player.prev_z == eng.player.z
+    assert eng.player.prev_view_z == eng.player.view_z
+    assert eng.player.prev_angle == eng.player.angle
+    eng.render_interp(0.01, 0)
+    let h_respawn_early = eng.frame_hash()
+    eng.render_interp(1.0, 0)
+    assert h_respawn_early == eng.frame_hash()
+}
+
+test "closing DR door reverses for straddling player and live monster but closes over corpse" {
+    // 1. Straddling player (center at y = -8, outside door sector 0..32, radius 16 overlaps y=0!)
+    let eng = Engine.from_wad_bytes(build_gameplay_test_wad())?
+    eng.player.x = 0.0
+    eng.player.y = -20.0
+    eng.player.angle = HALF_PI
+    eng.step_ex_norender(INPUT_USE, 0)
+    for _ in 0..70 {
+        eng.step_ex_norender(0, 0)
+    }
+    assert eng.game.heights.ceils[1] >= 120.0
+
+    // Place player straddling the south door edge (center in sector 0, circle overlaps door sector 1)
+    eng.player.y = -8.0
+    // Fast-forward door wait timer so it starts closing immediately
+    eng.game.doors[0].state = DOOR_CLOSING
+    let reversed = false
+    for _ in 0..50 {
+        eng.step_ex_norender(0, 0)
+        assert eng.game.heights.ceils[1] >= eng.player.z + PLAYER_HEIGHT
+        if (eng.game.sound_events & SFX_DOOR_OPEN) != 0 && eng.game.doors[0].state == DOOR_OPENING {
+            reversed = true
+            break
+        }
+    }
+    assert reversed
+    // Player must NOT be wedged — can freely walk backward out of doorway
+    let y_before = eng.player.y
+    for _ in 0..8 {
+        eng.step_ex_norender(INPUT_BACK, 0)
+    }
+    assert eng.player.y < y_before - 10.0
+
+    // 2. Live solid monster in doorway reverses closing door; dead corpse does NOT block closing!
+    let eng2 = Engine.from_wad_bytes(build_gameplay_test_wad())?
+    eng2.player.x = 0.0
+    eng2.player.y = -32.0
+    eng2.player.angle = HALF_PI
+    eng2.step_ex_norender(INPUT_USE, 0)
+    for _ in 0..70 {
+        eng2.step_ex_norender(0, 0)
+    }
+    eng2.player.y = -120.0 // move player well clear of doorway
+    if make_mobj(MT_IMP, 0.0, 16.0, 0.0, -HALF_PI, false) is .Some(imp) {
+        eng2.game.mobjs.push(imp)
+    }
+    eng2.game.heights.ceils[1] = 62.0
+    eng2.game.doors[0].state = DOOR_CLOSING
+    let monster_reversed = false
+    for _ in 0..20 {
+        eng2.step_ex_norender(0, 0)
+        if eng2.game.doors[0].state == DOOR_OPENING && (eng2.game.sound_events & SFX_DOOR_OPEN) != 0 {
+            monster_reversed = true
+            break
+        }
+    }
+    assert monster_reversed
+
+    // Kill the monster -> immediately non-solid -> door now closes cleanly to base_ceil (0.0)
+    damage_mobj(eng2.map, mut eng2.player, mut eng2.game, 0, 200)
+    assert !eng2.game.mobjs[0].solid
+    eng2.game.doors[0].state = DOOR_CLOSING
+    for _ in 0..70 {
+        eng2.step_ex_norender(0, 0)
+    }
+    assert eng2.game.heights.ceils[1] == 0.0
+    assert eng2.game.doors[0].state == DOOR_DONE
+}
+
+test "player rides lowering and rising lifts smoothly without bouncing or view squash" {
+    let eng = Engine.from_wad_bytes(build_lift_exit_test_wad())?
+    // Trigger lift (sector 1, floor=64 -> low=0 -> high=64) and place player standing on it
+    eng.step_ex_norender(INPUT_USE, 0)
+    eng.player.x = 0.0
+    eng.player.y = 96.0
+    eng.player.z = eng.game.heights.floors[1]
+    eng.player.view_height = PLAYER_EYE_HEIGHT
+    eng.player.delta_view_height = 0.0
+    eng.player.view_z = eng.player.z + PLAYER_EYE_HEIGHT
+
+    // Ride lift ALL the way down: z must track floor_h every tic with vz == 0
+    for _ in 0..20 {
+        eng.step_ex_norender(0, 0)
+        assert abs_f64(eng.player.z - eng.game.heights.floors[1]) < 0.01
+        assert eng.player.vz == 0.0
+    }
+    assert eng.player.z == 0.0
+    assert eng.game.heights.floors[1] == 0.0
+
+    // Wait at bottom then ride ALL the way up: z tracks floor_h AND view_height stays full 41.0 (no crouch!)
+    for _ in 0..140 {
+        eng.step_ex_norender(0, 0)
+        assert abs_f64(eng.player.z - eng.game.heights.floors[1]) < 0.01
+        assert eng.player.view_height >= PLAYER_EYE_HEIGHT - 0.01
+    }
+    assert eng.player.z == 64.0
+    assert eng.game.heights.floors[1] == 64.0
+}
+
+test "USE passes through open 2-sided lines and walk triggers but is blocked by closed doors" {
+    let eng = Engine.from_wad_bytes(build_use_passthrough_test_wad())?
+    // Player at (0, 0) facing North (+Y):
+    //   y = 12: open 2-sided non-special linedef (stair/light split)
+    //   y = 24: open 2-sided walk-over trigger (special = 88)
+    //   y = 40: SR lift switch (special = 62, tag = 1)
+    assert eng.game.heights.floors[2] == 64.0
+    eng.step_ex_norender(INPUT_USE, 0)
+    assert (eng.game.sound_events & SFX_SWITCH) != 0
+    assert (eng.game.sound_events & SFX_LIFT) != 0
+    for _ in 0..10 {
+        eng.step_ex_norender(0, 0)
+    }
+    assert eng.game.heights.floors[2] < 64.0
+
+    // Now test a CLOSED 2-sided non-special shutter (ceil = 0, floor = 0) at y = 16 in front of switch at y = 40
+    let blocked = Engine.from_wad_bytes(build_use_blocked_shutter_test_wad())?
+    assert blocked.game.heights.floors[2] == 64.0
+    blocked.step_ex_norender(INPUT_USE, 0)
+    assert (blocked.game.sound_events & SFX_LIFT) == 0
+    assert blocked.game.heights.floors[2] == 64.0
+}
+
+test "classic DOOM pickup limits preserve unconsumed items and corpses never block" {
+    let eng = Engine.from_demo()?
+    // Full health (100), full bullets (200), full shells (50), green armor (100)
+    eng.player.health = 100
+    eng.player.bullets = 200
+    eng.player.shells = 50
+    eng.player.armor = 100
+    eng.player.armor_type = 1
+
+    if make_mobj(MT_MEDIKIT, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m1) { eng.game.mobjs.push(m1) }
+    if make_mobj(MT_STIMPACK, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m2) { eng.game.mobjs.push(m2) }
+    if make_mobj(MT_CLIP, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m3) { eng.game.mobjs.push(m3) }
+    if make_mobj(MT_SHELLS, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m4) { eng.game.mobjs.push(m4) }
+    if make_mobj(MT_GREEN_ARMOR, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(m5) { eng.game.mobjs.push(m5) }
+
+    eng.step_ex_norender(0, 0)
+    // None of those 5 should have been wasted/consumed!
+    assert (eng.game.sound_events & SFX_PICKUP) == 0
+    for i in 0..5 {
+        assert eng.game.mobjs[i].active
+    }
+
+    // Health bonus & armor bonus DO pick up above 100 (up to 200), and Blue Armor upgrades from 100 -> 200
+    if make_mobj(MT_HEALTH_BONUS, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(hb) { eng.game.mobjs.push(hb) }
+    if make_mobj(MT_ARMOR_BONUS, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(ab) { eng.game.mobjs.push(ab) }
+    eng.step_ex_norender(0, 0)
+    assert eng.player.health == 101
+    assert eng.player.armor == 101
+    assert !eng.game.mobjs[5].active
+    assert !eng.game.mobjs[6].active
+
+    // Blue Armor upgrades 101 -> 200, then second Blue Armor at 200 is NOT wasted
+    if make_mobj(MT_BLUE_ARMOR, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(ba1) { eng.game.mobjs.push(ba1) }
+    eng.step_ex_norender(0, 0)
+    assert eng.player.armor == 200
+    assert eng.player.armor_type == 2
+    if make_mobj(MT_BLUE_ARMOR, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(ba2) { eng.game.mobjs.push(ba2) }
+    eng.step_ex_norender(0, 0)
+    assert eng.game.mobjs[eng.game.mobjs.len() - 1].active
+}
+
+test "weapon switch mid-cooldown cancel dry-fire priority and ammo sync" {
+    let eng = Engine.from_demo()?
+    eng.player.weapons_owned = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)
+    eng.player.bullets = 10
+    eng.player.shells = 5
+    eng.game.weapon.current = WEAPON_SHOTGUN
+
+    // Fire Shotgun (cooldown = 28), queue switch to Pistol mid-cooldown, then cancel back to Shotgun
+    eng.step_ex_norender(INPUT_FIRE, 0)
+    assert eng.game.weapon.fire_timer == 28
+    eng.step_ex_norender(INPUT_WEAPON_2, 0)
+    assert eng.game.weapon.pending == WEAPON_PISTOL
+    eng.step_ex_norender(INPUT_WEAPON_3, 0)
+    assert eng.game.weapon.pending == 0
+
+    // Wait out cooldown -> stays on Shotgun and anim_frame returns to 0 immediately when fire_timer hits 0
+    for _ in 0..30 {
+        eng.step_ex_norender(0, 0)
+    }
+    assert eng.game.weapon.current == WEAPON_SHOTGUN
+    assert eng.game.weapon.fire_timer == 0
+    assert eng.game.weapon.anim_frame == 0
+    assert eng.player.ammo == eng.player.shells
+
+    // Dry-fire auto-switch priority: Chaingun -> Shotgun -> Pistol -> Fist
+    eng.player.shells = 0
+    eng.player.bullets = 2
+    eng.step_ex_norender(INPUT_FIRE, 0)
+    assert eng.game.weapon.pending == WEAPON_CHAINGUN
+    for _ in 0..12 {
+        eng.step_ex_norender(0, 0)
+    }
+    assert eng.game.weapon.current == WEAPON_CHAINGUN
+    assert eng.player.ammo == 2
+
+    // Empty bullets -> dry fire switches to Fist (since shells == 0), then clip pickup switches back to Chaingun!
+    eng.player.bullets = 0
+    eng.step_ex_norender(INPUT_FIRE, 0)
+    for _ in 0..12 {
+        eng.step_ex_norender(0, 0)
+    }
+    assert eng.game.weapon.current == WEAPON_FIST
+    assert eng.player.ammo == -1
+
+    if make_mobj(MT_CLIP, eng.player.x, eng.player.y, 0.0, 0.0, false) is .Some(clip) {
+        eng.game.mobjs.push(clip)
+    }
+    eng.step_ex_norender(0, 0)
+    assert eng.game.weapon.pending == WEAPON_CHAINGUN
+    for _ in 0..12 {
+        eng.step_ex_norender(0, 0)
+    }
+    assert eng.game.weapon.current == WEAPON_CHAINGUN
+    assert eng.player.ammo == 10
+}
+
+test "monsters and BAL1 fireballs are blocked by closed doors steps and low ceilings" {
+    // 1. Imp behind a closed door must NOT wake up, must NOT melee through door, and fireballs must NOT pass through
+    let eng = Engine.from_wad_bytes(build_gameplay_test_wad())?
+    eng.player.x = 0.0
+    eng.player.y = -20.0
+    eng.player.angle = HALF_PI
+    // Place Imp right on the north side of the 32-unit closed door (dist = 72, close enough to test LOS & wake)
+    if make_mobj(MT_IMP, 0.0, 52.0, 0.0, -HALF_PI, false) is .Some(imp) {
+        eng.game.mobjs.push(imp)
+    }
+    // Fire pistol and wait 30 ticks -> Imp behind closed door stays IDLE!
+    eng.step_ex_norender(INPUT_FIRE, 0)
+    for _ in 0..30 {
+        eng.step_ex_norender(0, 0)
+    }
+    assert eng.game.mobjs[0].state == AI_IDLE
+
+    // Force Imp awake and right against the closed door (within melee range): must NOT damage player!
+    let hp0 = eng.player.health
+    let m = eng.game.mobjs[0]
+    m.state = AI_CHASE
+    m.y = 36.0
+    m.attack_cd = 0
+    eng.game.mobjs[0] = m
+    for _ in 0..30 {
+        eng.step_ex_norender(0, 0)
+    }
+    assert eng.player.health == hp0
+
+    // 2. BAL1 fireball flying at z=32 toward a high ledge (floor=64) must explode on the step, NOT pass through!
+    let ledge = Engine.from_wad_bytes(build_ledge_autoaim_test_wad())?
+    ledge.player.x = 0.0
+    ledge.player.y = -100.0
+    ledge.game.mobjs.push(Mobj {
+        kind: MT_FIREBALL
+        category: CAT_PROJECTILE
+        x: 0.0
+        y: -15.0
+        z: 32.0
+        vx: 0.0
+        vy: 10.0
+        vz: 0.0
+        angle: HALF_PI
+        radius: 6.0
+        height: 8.0
+        hp: 1
+        max_hp: 1
+        state: AI_PROJECTILE
+        state_timer: 50
+        attack_cd: 0
+        frame: 0
+        solid: false
+        shootable: false
+        active: true
+        dropped: false
+        owner_idx: -1
+        move_dir: 0.0
+        move_count: 0
+    })
+    // Step 3 tics: fireball crosses y=0 where floor jumps from 0 to 64 -> must explode (AI_DEAD) at y < 0!
+    for _ in 0..3 {
+        ledge.step_ex_norender(0, 0)
+    }
+    assert ledge.game.mobjs[0].state == AI_DEAD
+    assert ledge.game.mobjs[0].y < 0.0
+}
+
+test "acute corner slide never clips through walls or wedges the player" {
+    let eng = Engine.from_wad_bytes(build_acute_corner_test_wad())?
+    // Sprint straight North into an acute V-shaped corner formed by two angled walls meeting at (0, 96)
+    for _ in 0..45 {
+        eng.step_ex_norender(INPUT_FORWARD | INPUT_RUN, 0)
+        // Must NEVER clip past apex y = 96 or outside the V-corridor
+        assert eng.player.y < 96.0
+    }
+    let stuck_y = eng.player.y
+    // Must NOT be permanently wedged — pressing BACK cleanly moves out of the corner!
+    for _ in 0..15 {
+        eng.step_ex_norender(INPUT_BACK, 0)
+    }
+    assert eng.player.y < stuck_y - 25.0
+}
+
+priv fn build_use_passthrough_test_wad() -> Vec<u8> {
+    let things = std.bytes.Bytes.new()
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, 90)
+    t_push_u16(mut things, 1)
+    t_push_u16(mut things, 7)
+
+    let verts = std.bytes.Bytes.new()
+    t_push_vert(mut verts, -128, -128) // 0
+    t_push_vert(mut verts, 128, -128)  // 1
+    t_push_vert(mut verts, 128, 40)    // 2
+    t_push_vert(mut verts, -128, 40)   // 3
+    t_push_vert(mut verts, -128, 12)   // 4
+    t_push_vert(mut verts, 128, 12)    // 5
+    t_push_vert(mut verts, -128, 24)   // 6
+    t_push_vert(mut verts, 128, 24)    // 7
+    t_push_vert(mut verts, 128, 160)   // 8
+    t_push_vert(mut verts, -128, 160)  // 9
+
+    let sectors = std.bytes.Bytes.new()
+    t_push_sector(mut sectors, 0, 128, 0)  // 0: start floor
+    t_push_sector(mut sectors, 8, 128, 0)  // 1: low 8-unit step between player and switch
+    t_push_sector(mut sectors, 64, 192, 1) // 2: lift sector tagged 1
+
+    let sidedefs = std.bytes.Bytes.new()
+    t_push_sidedef(mut sidedefs, "STARTAN3", 0) // 0
+    t_push_sidedef(mut sidedefs, "STARTAN3", 1) // 1
+    t_push_sidedef(mut sidedefs, "SW1BRCOM", 1) // 2
+    t_push_sidedef(mut sidedefs, "PLAT1", 2)    // 3
+
+    let linedefs = std.bytes.Bytes.new()
+    t_push_linedef(mut linedefs, 0, 1, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 1, 2, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 3, 0, 1, 0, 0, 0, 65535)
+    // Open 2-sided stair/light split at y=12 (special=0)
+    t_push_linedef(mut linedefs, 4, 5, 4, 0, 0, 0, 1)
+    // Open 2-sided walk-over trigger at y=24 (special=88, NOT a USE special)
+    t_push_linedef(mut linedefs, 6, 7, 4, 88, 1, 1, 1)
+    // SR Lift switch at y=40 (special=62, tag=1)
+    t_push_linedef(mut linedefs, 3, 2, 4, 62, 1, 2, 3)
+    t_push_linedef(mut linedefs, 2, 8, 1, 0, 0, 3, 65535)
+    t_push_linedef(mut linedefs, 8, 9, 1, 0, 0, 3, 65535)
+    t_push_linedef(mut linedefs, 9, 3, 1, 0, 0, 3, 65535)
+
+    t_assemble_single_map_wad("E1M1", things, linedefs, sidedefs, verts, sectors)
+}
+
+priv fn build_use_blocked_shutter_test_wad() -> Vec<u8> {
+    let things = std.bytes.Bytes.new()
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, 90)
+    t_push_u16(mut things, 1)
+    t_push_u16(mut things, 7)
+
+    let verts = std.bytes.Bytes.new()
+    t_push_vert(mut verts, -128, -128) // 0
+    t_push_vert(mut verts, 128, -128)  // 1
+    t_push_vert(mut verts, 128, 40)    // 2
+    t_push_vert(mut verts, -128, 40)   // 3
+    t_push_vert(mut verts, -128, 16)   // 4
+    t_push_vert(mut verts, 128, 16)    // 5
+    t_push_vert(mut verts, 128, 160)   // 6
+    t_push_vert(mut verts, -128, 160)  // 7
+
+    let sectors = std.bytes.Bytes.new()
+    t_push_sector(mut sectors, 0, 128, 0)  // 0: player room
+    t_push_sector(mut sectors, 0, 0, 0)    // 1: closed shutter sector (open_top <= open_bot!)
+    t_push_sector(mut sectors, 64, 192, 1) // 2: lift sector tagged 1
+
+    let sidedefs = std.bytes.Bytes.new()
+    t_push_sidedef(mut sidedefs, "STARTAN3", 0) // 0
+    t_push_sidedef(mut sidedefs, "BIGDOOR2", 1) // 1
+    t_push_sidedef(mut sidedefs, "SW1BRCOM", 1) // 2
+    t_push_sidedef(mut sidedefs, "PLAT1", 2)    // 3
+
+    let linedefs = std.bytes.Bytes.new()
+    t_push_linedef(mut linedefs, 0, 1, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 1, 2, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 3, 0, 1, 0, 0, 0, 65535)
+    // Closed 2-sided shutter at y=16 (special=0, open_top=0 <= open_bot=0)
+    t_push_linedef(mut linedefs, 4, 5, 4, 0, 0, 0, 1)
+    // SR Lift switch behind shutter at y=40
+    t_push_linedef(mut linedefs, 3, 2, 4, 62, 1, 2, 3)
+    t_push_linedef(mut linedefs, 2, 6, 1, 0, 0, 3, 65535)
+    t_push_linedef(mut linedefs, 6, 7, 1, 0, 0, 3, 65535)
+    t_push_linedef(mut linedefs, 7, 3, 1, 0, 0, 3, 65535)
+
+    t_assemble_single_map_wad("E1M1", things, linedefs, sidedefs, verts, sectors)
+}
+
+priv fn build_acute_corner_test_wad() -> Vec<u8> {
+    let things = std.bytes.Bytes.new()
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, -60)
+    t_push_i16(mut things, 90)
+    t_push_u16(mut things, 1)
+    t_push_u16(mut things, 7)
+
+    // Acute V-shaped wedge meeting at apex (0, 96) with ~36 deg interior angle
+    let verts = std.bytes.Bytes.new()
+    t_push_vert(mut verts, -96, -128) // 0
+    t_push_vert(mut verts, 96, -128)  // 1
+    t_push_vert(mut verts, 64, -128)  // 2
+    t_push_vert(mut verts, 0, 96)     // 3: acute apex
+    t_push_vert(mut verts, -64, -128) // 4
+
+    let sectors = std.bytes.Bytes.new()
+    t_push_sector(mut sectors, 0, 128, 0)
+
+    let sidedefs = std.bytes.Bytes.new()
+    t_push_sidedef(mut sidedefs, "STARTAN3", 0)
+
+    let linedefs = std.bytes.Bytes.new()
+    t_push_linedef(mut linedefs, 4, 2, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 2, 3, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 3, 4, 1, 0, 0, 0, 65535)
+
+    t_assemble_single_map_wad("E1M1", things, linedefs, sidedefs, verts, sectors)
+}
+
 priv fn build_diagonal_wall_test_wad() -> Vec<u8> {
     let things = std.bytes.Bytes.new()
     t_push_i16(mut things, 0)

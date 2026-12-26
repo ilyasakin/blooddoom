@@ -105,7 +105,8 @@ pub fn Engine.render_interp(mut eng: Engine, alpha: f64, extra_yaw_mrad: i32) ->
     let iy = p.prev_y + (p.y - p.prev_y) * a
     let iview_z = p.prev_view_z + (p.view_z - p.prev_view_z) * a
     let da = wrap_angle(p.angle - p.prev_angle)
-    let iangle = wrap_angle(p.prev_angle + da * a + extra_yaw_mrad.to_f64() * 0.001)
+    let yaw_delta = if p.alive { extra_yaw_mrad.to_f64() * 0.001 } else { 0.0 }
+    let iangle = wrap_angle(p.prev_angle + da * a + yaw_delta)
     let (cur_bx, cur_by) = compute_weapon_bob(p, eng.game.weapon)
     let ibx = p.prev_bob_x + (cur_bx - p.prev_bob_x) * a
     let iby = p.prev_bob_y + (cur_by - p.prev_bob_y) * a
@@ -143,6 +144,7 @@ priv fn advance_to_next_map(mut eng: Engine) -> () {
     let prev_weapons = eng.player.weapons_owned
     let prev_cur_weapon = eng.game.weapon.current
     let saved_sfx = eng.game.sound_events
+    let saved_input = eng.game.prev_input
 
     if eng.wad.find_next_map(eng.map.name) is .Some(next_idx) {
         let loaded: Option<MapData> = try {
@@ -167,6 +169,7 @@ priv fn advance_to_next_map(mut eng: Engine) -> () {
             next_game.weapon.current = prev_cur_weapon
             next_player.ammo = weapon_ammo(next_player, prev_cur_weapon)
             next_game.sound_events = saved_sfx
+            next_game.prev_input = saved_input
             eng.map = next_map
             eng.game = next_game
             eng.player = next_player
@@ -179,8 +182,10 @@ priv fn advance_to_next_map(mut eng: Engine) -> () {
 }
 
 priv fn reload_current_map(mut eng: Engine) -> () {
+    let saved_input = eng.game.prev_input
     let fresh_game = GameState.from_map(eng.map)
     let fresh_player = spawn_player(eng.map, fresh_game.heights)
+    fresh_game.prev_input = saved_input
     eng.game = fresh_game
     eng.player = fresh_player
 }
