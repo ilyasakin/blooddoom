@@ -7,6 +7,8 @@ Package {
             "blooddoom_create"
             "blooddoom_snapshot"
             "blooddoom_step"
+            "blooddoom_tick_only"
+            "blooddoom_render_interp"
             "blooddoom_destroy"
             "blooddoom_run_seq"
             "blooddoom_run_seq_ex"

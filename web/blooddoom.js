@@ -198,7 +198,8 @@ export class BloodDoomWasm {
         alpha,
         extraYawMrad | 0,
         this.rgbaPtr, FB_BYTES,
-        this.statusPtr, STATUS_CAP,
+        readStatus ? this.statusPtr : 0,
+        readStatus ? STATUS_CAP : 0,
       ),
     );
     if (!readStatus) {

@@ -261,13 +261,21 @@ async function createWasmHarness() {
       if (hasFastExports()) {
         const t1 = performance.now();
         for (let i = 0; i < frames; i++) {
-          if (i % 4 === 0) {
+          const wantStatus = (i % 4 === 0);
+          if (wantStatus) {
             const sfx = Number(e.blooddoom_tick_only(handle, FWD, 0));
             if (sfx < 0) throw new Error(`benchmark tick_only failed (${sfx})`);
           }
           const alpha = (i % 4) / 4;
           const n = Number(
-            e.blooddoom_render_interp(handle, alpha, 0, rgbaPtr, FB_BYTES, statusPtr, STATUS_CAP),
+            e.blooddoom_render_interp(
+              handle,
+              alpha,
+              0,
+              rgbaPtr, FB_BYTES,
+              wantStatus ? statusPtr : 0,
+              wantStatus ? STATUS_CAP : 0,
+            ),
           );
           if (n < 0) throw new Error(`benchmark render_interp failed (${n})`);
         }
@@ -329,6 +337,10 @@ async function main() {
 
   const wasm = await createWasmHarness();
   console.log('  PASS  WebAssembly.Module.imports == [] (zero-import Wasm)');
+  if (!wasm.hasFastExports()) {
+    throw new Error('Expected blooddoom_tick_only and blooddoom_render_interp Wasm exports');
+  }
+  console.log('  PASS  Fast interactive exports present (blooddoom_tick_only + blooddoom_render_interp)');
 
   let passed = 0;
   let failed = 0;
