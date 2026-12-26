@@ -298,7 +298,7 @@
 
       elHp.textContent = st.alive === false ? 'DEAD (USE)' : `${hp}%`;
       elArmor.textContent = `${armor}%`;
-      elAmmo.textContent = `${ammo} · ${wpn}`;
+      elAmmo.textContent = (st.weapon === 1) ? `— · ${wpn}` : `${ammo} · ${wpn}`;
       elKills.innerHTML =
         `${kills}/${total} ` +
         `<span class="keys-row">` +

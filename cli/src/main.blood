@@ -1,20 +1,5 @@
 namespace blooddoom.cli
 
-// Input bitmasks matching core/src/engine.blood (extended gameplay contract)
-const CLI_INPUT_FORWARD: u32 = 1
-const CLI_INPUT_BACK: u32 = 2
-const CLI_INPUT_TURN_LEFT: u32 = 4
-const CLI_INPUT_TURN_RIGHT: u32 = 8
-const CLI_INPUT_STRAFE_LEFT: u32 = 16
-const CLI_INPUT_STRAFE_RIGHT: u32 = 32
-const CLI_INPUT_USE: u32 = 64
-const CLI_INPUT_FIRE: u32 = 128
-const CLI_INPUT_RUN: u32 = 256
-const CLI_INPUT_WEAPON_1: u32 = 512
-const CLI_INPUT_WEAPON_2: u32 = 1024
-const CLI_INPUT_WEAPON_3: u32 = 2048
-const CLI_INPUT_WEAPON_4: u32 = 4096
-
 priv fn load_engine(wad_path: Option<str>) -> blooddoom.Engine needs { std.sys.Fs } fails { std.sys.IoError, blooddoom.WadError } {
     match wad_path {
         .Some(path) => {
@@ -40,39 +25,16 @@ priv fn step_seq_str(mut eng: blooddoom.Engine, seq_arg: str) {
     }
 }
 
-/// Renders a responsive `cols x rows` UTF-8 truecolor half-block ANSI frame
-/// directly from `eng.fb.rgba` (zero allocations inside inner loops).
-priv fn render_ansi_sized(eng: blooddoom.Engine, cols: u64, rows: u64) -> str {
-    let w: u64 = if cols < 20 { 20 } else if cols > 160 { 160 } else { cols }
-    let h: u64 = if rows < 10 { 10 } else if rows > 100 { 100 } else { rows }
-    let out = std.bytes.Bytes.with_capacity(w * h * 26 + 64)
-    let sw = blooddoom.SCREEN_W
-    let sh = blooddoom.SCREEN_H
-    let h2 = h * 2
-    for r in 0..h {
-        let y_top = (r * 2) * sh / h2
-        let y_bot = (r * 2 + 1) * sh / h2
-        for c in 0..w {
-            let x = c * sw / w
-            let pt = (y_top * sw + x) * 4
-            let pb = (y_bot * sw + x) * 4
-            out.push_str("\x1b[38;2;")
-            out.push_u64(eng.fb.rgba[pt].to_u64())
-            out.push_byte(';')
-            out.push_u64(eng.fb.rgba[pt + 1].to_u64())
-            out.push_byte(';')
-            out.push_u64(eng.fb.rgba[pt + 2].to_u64())
-            out.push_str(";48;2;")
-            out.push_u64(eng.fb.rgba[pb].to_u64())
-            out.push_byte(';')
-            out.push_u64(eng.fb.rgba[pb + 1].to_u64())
-            out.push_byte(';')
-            out.push_u64(eng.fb.rgba[pb + 2].to_u64())
-            out.push_str("m▀")
-        }
-        out.push_str("\x1b[0m\r\n")
-    }
-    out.to_str() ?? ""
+priv fn clamp_term_dim(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn weapon_label(w: u8) -> str {
+    if w == 1 { "FIST" }
+    else if w == 2 { "PISTOL" }
+    else if w == 3 { "SHOTGUN" }
+    else if w == 4 { "CHAINGUN" }
+    else { "WPN" }
 }
 
 priv fn query_term_size() -> (u64, u64) needs { std.sys.Tty } {
@@ -198,8 +160,10 @@ priv fn run_play_mode(wad_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.S
         // Draw frame to terminal
         let tsize: (u64, u64) = if is_tty { query_term_size() } else { (80, 25) }
         let (tcols, trows) = tsize
-        let draw_rows = if trows > 2 { trows - 1 } else { 10 }
-        let ansi = render_ansi_sized(eng, tcols, draw_rows)
+        let draw_cols = clamp_term_dim(tcols, 20, 160)
+        let draw_rows = clamp_term_dim(if trows > 2 { trows - 1 } else { 10 }, 10, 60)
+        let raw_ansi = eng.to_ansi_halfblock_sized(draw_cols, draw_rows)
+        let ansi = if is_tty { raw_ansi.replace("\n", "\r\n") } else { raw_ansi }
         let st = eng.status()
         outbuf.clear()
         if is_tty {
@@ -208,13 +172,19 @@ priv fn run_play_mode(wad_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.S
         outbuf.push_str(ansi)
         outbuf.push_str("\x1b[7m BLOODDOOM | ")
         outbuf.push_str(st.map_name)
-        outbuf.push_str(" | tick ")
-        outbuf.push_u64(st.ticks)
-        outbuf.push_str(" | pos (")
-        outbuf.push_i64(st.player_x)
-        outbuf.push_str(",")
-        outbuf.push_i64(st.player_y)
-        outbuf.push_str(") | WASD/Arrows E/Space:Use F:Fire 1-4:Wpn Q/Esc:Quit \x1b[0m\x1b[K")
+        outbuf.push_str(" | HP:")
+        outbuf.push_i64(st.health.to_i64())
+        outbuf.push_str(" ARM:")
+        outbuf.push_i64(st.armor.to_i64())
+        outbuf.push_str(" AMMO:")
+        outbuf.push_i64(st.ammo.to_i64())
+        outbuf.push_str(" ")
+        outbuf.push_str(weapon_label(st.weapon))
+        outbuf.push_str(" | KILLS:")
+        outbuf.push_u64(st.kills.to_u64())
+        outbuf.push_byte('/')
+        outbuf.push_u64(st.total_monsters.to_u64())
+        outbuf.push_str(" | WASD/Arrows E/Space:Use F:Fire 1-4:Wpn Q/Esc:Quit \x1b[0m\x1b[K")
         let wrote_ok = std.sys.Stdio.write_out_or_broken_pipe(outbuf.view_of())?
         if !wrote_ok {
             running = false
@@ -273,12 +243,12 @@ priv fn run_play_mode(wad_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.S
                         else if b == 'D' { hold_sright = 4; hold_run = 4 }
                         else if b == 'j' || b == 'J' { hold_left = 3 }
                         else if b == 'l' || b == 'L' { hold_right = 3 }
-                        else if b == 'e' || b == 'E' || b == ' ' { tap_mask = tap_mask | CLI_INPUT_USE }
-                        else if b == 'f' || b == 'F' || b == '\r' || b == '\n' { tap_mask = tap_mask | CLI_INPUT_FIRE }
-                        else if b == '1' { tap_mask = tap_mask | CLI_INPUT_WEAPON_1 }
-                        else if b == '2' { tap_mask = tap_mask | CLI_INPUT_WEAPON_2 }
-                        else if b == '3' { tap_mask = tap_mask | CLI_INPUT_WEAPON_3 }
-                        else if b == '4' { tap_mask = tap_mask | CLI_INPUT_WEAPON_4 }
+                        else if b == 'e' || b == 'E' || b == ' ' { tap_mask = tap_mask | blooddoom.INPUT_USE }
+                        else if b == 'f' || b == 'F' || b == '\r' || b == '\n' { tap_mask = tap_mask | blooddoom.INPUT_FIRE }
+                        else if b == '1' { tap_mask = tap_mask | blooddoom.INPUT_WEAPON_1 }
+                        else if b == '2' { tap_mask = tap_mask | blooddoom.INPUT_WEAPON_2 }
+                        else if b == '3' { tap_mask = tap_mask | blooddoom.INPUT_WEAPON_3 }
+                        else if b == '4' { tap_mask = tap_mask | blooddoom.INPUT_WEAPON_4 }
                         i += 1
                     }
                 }
@@ -309,13 +279,13 @@ priv fn run_play_mode(wad_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.S
         }
 
         let mask: u32 = tap_mask
-        if hold_fwd > 0 { mask = mask | CLI_INPUT_FORWARD; hold_fwd -= 1 }
-        if hold_back > 0 { mask = mask | CLI_INPUT_BACK; hold_back -= 1 }
-        if hold_left > 0 { mask = mask | CLI_INPUT_TURN_LEFT; hold_left -= 1 }
-        if hold_right > 0 { mask = mask | CLI_INPUT_TURN_RIGHT; hold_right -= 1 }
-        if hold_sleft > 0 { mask = mask | CLI_INPUT_STRAFE_LEFT; hold_sleft -= 1 }
-        if hold_sright > 0 { mask = mask | CLI_INPUT_STRAFE_RIGHT; hold_sright -= 1 }
-        if hold_run > 0 { mask = mask | CLI_INPUT_RUN; hold_run -= 1 }
+        if hold_fwd > 0 { mask = mask | blooddoom.INPUT_FORWARD; hold_fwd -= 1 }
+        if hold_back > 0 { mask = mask | blooddoom.INPUT_BACK; hold_back -= 1 }
+        if hold_left > 0 { mask = mask | blooddoom.INPUT_TURN_LEFT; hold_left -= 1 }
+        if hold_right > 0 { mask = mask | blooddoom.INPUT_TURN_RIGHT; hold_right -= 1 }
+        if hold_sleft > 0 { mask = mask | blooddoom.INPUT_STRAFE_LEFT; hold_sleft -= 1 }
+        if hold_sright > 0 { mask = mask | blooddoom.INPUT_STRAFE_RIGHT; hold_sright -= 1 }
+        if hold_run > 0 { mask = mask | blooddoom.INPUT_RUN; hold_run -= 1 }
 
         eng.step(mask)
 

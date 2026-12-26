@@ -76,10 +76,7 @@ pub fn blooddoom_step(
     let .Some(eng) = std.hot.try_box_take<blooddoom.Engine>(handle) else {
         return -2
     }
-    if turn_mrad != 0 {
-        eng.player.angle = blooddoom.wrap_angle(eng.player.angle + turn_mrad.to_f64() * 0.001)
-    }
-    eng.step(input_mask)
+    eng.step_ex(input_mask, turn_mrad)
     let n = write_outputs(eng, mut out_rgba, mut out_status)
     std.hot.box_put(handle, move eng)
     n
