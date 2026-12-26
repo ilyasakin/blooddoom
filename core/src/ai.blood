@@ -300,6 +300,8 @@ pub fn try_pickup_item(mut player: Player, mut game: GameState, idx: u64) -> boo
     }
     let k = m.kind
     let picked = false
+    let old_bullets = player.bullets
+    let old_shells = player.shells
 
     if k == MT_BLUE_KEY || k == MT_BLUE_SKULL {
         if (player.keys_mask & KEY_BLUE) == 0 {
@@ -400,10 +402,11 @@ pub fn try_pickup_item(mut player: Player, mut game: GameState, idx: u64) -> boo
         }
     } else if k == MT_CHAINGUN {
         let had = (player.weapons_owned & (1 << 4)) != 0
+        let amt = if m.dropped { 10 } else { 20 }
         let max_b = player_max_bullets(player)
         if !had || player.bullets < max_b {
             player.weapons_owned = player.weapons_owned | (1 << 4)
-            player.bullets = if player.bullets + 20 > max_b { max_b } else { player.bullets + 20 }
+            player.bullets = if player.bullets + amt > max_b { max_b } else { player.bullets + amt }
             if !had {
                 game.weapon.pending = WEAPON_CHAINGUN
             }
@@ -419,6 +422,19 @@ pub fn try_pickup_item(mut player: Player, mut game: GameState, idx: u64) -> boo
     }
 
     if picked {
+        // Classic DOOM P_GiveAmmo: auto-switch off Fist when picking up ammo from 0
+        if game.weapon.current == WEAPON_FIST && game.weapon.pending == 0 {
+            if old_bullets == 0 && player.bullets > 0 {
+                game.weapon.pending = if (player.weapons_owned & (1 << 4)) != 0 {
+                    WEAPON_CHAINGUN
+                } else {
+                    WEAPON_PISTOL
+                }
+            } else if old_shells == 0 && player.shells > 0 && (player.weapons_owned & (1 << 3)) != 0 {
+                game.weapon.pending = WEAPON_SHOTGUN
+            }
+        }
+        player.ammo = weapon_ammo(player, game.weapon.current)
         m.active = false
         game.mobjs[idx] = m
         player.pickup_timer = 10
@@ -620,14 +636,16 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
             m.state_timer = 6
         }
 
-        // Check melee attack
+        // Check melee attack (requires LOS so monsters never attack through closed doors/walls)
         let melee_range = m.radius + PLAYER_RADIUS + 24.0
         if dist <= melee_range && m.attack_cd == 0 {
-            m.state = AI_ATTACK
-            m.state_timer = 14
-            m.frame = 0
-            game.mobjs[i] = m
-            continue
+            if line_of_sight_with_heights(map, game.heights, m.x, m.y, player.x, player.y) {
+                m.state = AI_ATTACK
+                m.state_timer = 14
+                m.frame = 0
+                game.mobjs[i] = m
+                continue
+            }
         }
 
         // Check ranged attack (for ranged monsters)
@@ -656,14 +674,14 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
         let ny = m.y + step_y
         let can_x = !collides_world(map, game.heights, nx, m.y, m.z, m.radius, m.height, true)
         let can_y = !collides_world(map, game.heights, m.x, ny, m.z, m.radius, m.height, true)
-        // Don't walk right into player's center
+        // Don't walk inside the player's collision circle (prevents wedging the player!)
         let p_rr = (m.radius + PLAYER_RADIUS) * (m.radius + PLAYER_RADIUS)
         let moved = false
-        if can_x && ((nx - player.x) * (nx - player.x) + (m.y - player.y) * (m.y - player.y)) >= p_rr * 0.85 {
+        if can_x && ((nx - player.x) * (nx - player.x) + (m.y - player.y) * (m.y - player.y)) >= p_rr {
             m.x = nx
             moved = true
         }
-        if can_y && ((m.x - player.x) * (m.x - player.x) + (ny - player.y) * (ny - player.y)) >= p_rr * 0.85 {
+        if can_y && ((m.x - player.x) * (m.x - player.x) + (ny - player.y) * (ny - player.y)) >= p_rr {
             m.y = ny
             moved = true
         }
@@ -681,9 +699,9 @@ priv fn execute_monster_attack(map: MapData, mut player: Player, mut game: GameS
     let m = game.mobjs[idx]
     let melee_range = m.radius + PLAYER_RADIUS + 28.0
 
-    // Demon / Spectre melee bite
+    // Demon / Spectre melee bite (re-check LOS so a closing door blocks mid-windup bites)
     if m.kind == MT_DEMON || m.kind == MT_SPECTRE {
-        if dist <= melee_range {
+        if dist <= melee_range && line_of_sight_with_heights(map, game.heights, m.x, m.y, player.x, player.y) {
             let dmg = 4 * game.rng.next_range(1, 10)
             damage_player(mut player, mut game, dmg)
         }
@@ -712,11 +730,13 @@ priv fn execute_monster_attack(map: MapData, mut player: Player, mut game: GameS
 
     // Imp / Cacodemon / Baron: scratch in melee, else fireball!
     if dist <= melee_range {
-        let dmg = 3 * game.rng.next_range(1, 8)
-        damage_player(mut player, mut game, dmg)
+        if line_of_sight_with_heights(map, game.heights, m.x, m.y, player.x, player.y) {
+            let dmg = 3 * game.rng.next_range(1, 8)
+            damage_player(mut player, mut game, dmg)
+        }
         return
     }
-    spawn_fireball(mut game, idx, m, player, angle_to_player, dist)
+    spawn_fireball(map, mut game, idx, m, player, angle_to_player, dist)
 }
 
 priv fn monster_hitscan_player(map: MapData, mut player: Player, mut game: GameState, m: Mobj, angle: f64, dmg: i32) -> () {
@@ -740,17 +760,35 @@ priv fn monster_hitscan_player(map: MapData, mut player: Player, mut game: GameS
     }
 }
 
-priv fn spawn_fireball(mut game: GameState, owner_idx: u64, m: Mobj, player: Player, angle: f64, dist: f64) -> () {
+priv fn spawn_fireball(map: MapData, mut game: GameState, owner_idx: u64, m: Mobj, player: Player, angle: f64, dist: f64) -> () {
     let speed = 10.0
     let start_z = m.z + 32.0
     let target_z = player.z + 30.0
     let ticks = if dist > 1.0 { dist / speed } else { 1.0 }
     let vz = clamp_f64((target_z - start_z) / ticks, -6.0, 6.0)
+    let spawn_x = m.x + det_cos(angle) * (m.radius + 8.0)
+    let spawn_y = m.y + det_sin(angle) * (m.radius + 8.0)
+    let blocked_on_spawn = projectile_blocked_by_world(
+        map,
+        game.heights,
+        m.x,
+        m.y,
+        start_z,
+        spawn_x,
+        spawn_y,
+        start_z,
+        6.0,
+        8.0
+    )
+    let px = if blocked_on_spawn { m.x + det_cos(angle) * 6.0 } else { spawn_x }
+    let py = if blocked_on_spawn { m.y + det_sin(angle) * 6.0 } else { spawn_y }
+    let init_state = if blocked_on_spawn { AI_DEAD } else { AI_PROJECTILE }
+    let init_timer: u32 = if blocked_on_spawn { 4 } else { 140 }
     game.mobjs.push(Mobj {
         kind: MT_FIREBALL
         category: CAT_PROJECTILE
-        x: m.x + det_cos(angle) * (m.radius + 8.0)
-        y: m.y + det_sin(angle) * (m.radius + 8.0)
+        x: px
+        y: py
         z: start_z
         vx: det_cos(angle) * speed
         vy: det_sin(angle) * speed
@@ -760,8 +798,8 @@ priv fn spawn_fireball(mut game: GameState, owner_idx: u64, m: Mobj, player: Pla
         height: 8.0
         hp: 1
         max_hp: 1
-        state: AI_PROJECTILE
-        state_timer: 140 // max lifetime ticks
+        state: init_state
+        state_timer: init_timer
         attack_cd: 0
         frame: 0
         solid: false
@@ -773,6 +811,96 @@ priv fn spawn_fireball(mut game: GameState, owner_idx: u64, m: Mobj, player: Pla
         move_count: 0
     })
     game.sound_events = game.sound_events | SFX_FIREBALL
+}
+
+/// Exact 3D world collision for projectiles (`BAL1`): checks destination sector floor/ceiling
+/// AND every linedef crossed by `(x0,y0,z0) -> (x1,y1,z1)` or within `radius` of `(x1,y1)`
+/// against 1-sided walls, closed doors (`open_top <= open_bot`), steps (`z < open_bot`),
+/// and low ceilings (`z + height > open_top`).
+priv fn projectile_blocked_by_world(
+    map: MapData,
+    heights: SectorHeights,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    radius: f64,
+    height: f64
+) -> bool {
+    let (fl, ce) = game_floor_ceil_at(map, heights, x1, y1)
+    if z1 <= fl || z1 + height >= ce {
+        return true
+    }
+
+    let rdx = x1 - x0
+    let rdy = y1 - y0
+    let min_x = min_f64(x0, x1) - radius
+    let max_x = max_f64(x0, x1) + radius
+    let min_y = min_f64(y0, y1) - radius
+    let max_y = max_f64(y0, y1) + radius
+    let r2 = radius * radius
+
+    for ld in map.linedefs {
+        let v1_idx = ld.v1.to_u64()
+        let v2_idx = ld.v2.to_u64()
+        if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
+            continue
+        }
+        let lx1 = map.vertices[v1_idx].x.to_f64()
+        let ly1 = map.vertices[v1_idx].y.to_f64()
+        let lx2 = map.vertices[v2_idx].x.to_f64()
+        let ly2 = map.vertices[v2_idx].y.to_f64()
+
+        if max_f64(lx1, lx2) < min_x || min_f64(lx1, lx2) > max_x || max_f64(ly1, ly2) < min_y || min_f64(ly1, ly2) > max_y {
+            continue
+        }
+
+        // Check segment crossing first
+        let sx = lx2 - lx1
+        let sy = ly2 - ly1
+        let denom = rdx * sy - rdy * sx
+        let crossed = false
+        let cross_t = 1.0
+        if abs_f64(denom) >= 0.000001 {
+            let qpx = lx1 - x0
+            let qpy = ly1 - y0
+            let t = (qpx * sy - qpy * sx) / denom
+            let u = (qpx * rdy - qpy * rdx) / denom
+            if t > 0.0 && t <= 1.0 && u >= 0.0 && u <= 1.0 {
+                crossed = true
+                cross_t = t
+            }
+        }
+        let touches_dest = dist_sq_point_segment(x1, y1, lx1, ly1, lx2, ly2) < r2
+        if !crossed && !touches_dest {
+            continue
+        }
+
+        let is_two_sided = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
+        if !is_two_sided {
+            return true
+        }
+        if ld.right_sidedef == 65535 || ld.right_sidedef.to_u64() >= map.sidedefs.len() {
+            return true
+        }
+        let f_sec = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_u64()
+        let b_sec = map.sidedefs[ld.left_sidedef.to_u64()].sector.to_u64()
+        if f_sec >= heights.floors.len() || b_sec >= heights.floors.len() {
+            continue
+        }
+        let open_top = min_f64(heights.ceils[f_sec], heights.ceils[b_sec])
+        let open_bot = max_f64(heights.floors[f_sec], heights.floors[b_sec])
+        if open_top <= open_bot {
+            return true
+        }
+        let test_z = if crossed { z0 + (z1 - z0) * cross_t } else { z1 }
+        if test_z < open_bot || test_z + height > open_top {
+            return true
+        }
+    }
+    false
 }
 
 priv fn step_projectile(map: MapData, mut player: Player, mut game: GameState, idx: u64) -> () {
@@ -806,10 +934,8 @@ priv fn step_projectile(map: MapData, mut player: Player, mut game: GameState, i
     let ny = p.y + p.vy
     let nz = p.z + p.vz
 
-    // Check wall / floor / ceiling collision
-    let (fl, ce) = game_floor_ceil_at(map, game.heights, nx, ny)
-    let hit_wall = !line_of_sight_with_heights(map, game.heights, p.x, p.y, nx, ny)
-    if hit_wall || nz <= fl || nz + p.height >= ce {
+    // Check 3D wall / closed door / step / low ceiling collision
+    if projectile_blocked_by_world(map, game.heights, p.x, p.y, p.z, nx, ny, nz, p.radius, p.height) {
         p.state = AI_DEAD
         p.state_timer = 4
         p.frame = 0
@@ -825,7 +951,7 @@ priv fn step_projectile(map: MapData, mut player: Player, mut game: GameState, i
     let pdx = player.x - p.x
     let pdy = player.y - p.y
     let prr = PLAYER_RADIUS + p.radius
-    if pdx * pdx + pdy * pdy <= prr * prr && p.z >= player.z && p.z <= player.z + PLAYER_HEIGHT {
+    if pdx * pdx + pdy * pdy <= prr * prr && p.z + p.height >= player.z && p.z <= player.z + PLAYER_HEIGHT {
         let dmg = 3 * game.rng.next_range(1, 8)
         damage_player(mut player, mut game, dmg)
         p.state = AI_DEAD
@@ -847,7 +973,7 @@ priv fn step_projectile(map: MapData, mut player: Player, mut game: GameState, i
         let dx = target.x - p.x
         let dy = target.y - p.y
         let rr = target.radius + p.radius
-        if dx * dx + dy * dy <= rr * rr && p.z >= target.z && p.z <= target.z + target.height {
+        if dx * dx + dy * dy <= rr * rr && p.z + p.height >= target.z && p.z <= target.z + target.height {
             let dmg = 3 * game.rng.next_range(1, 8)
             p.state = AI_DEAD
             p.state_timer = 4
