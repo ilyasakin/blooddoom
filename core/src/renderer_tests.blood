@@ -302,3 +302,400 @@ test "render_frame_full handles textured walls flats sky sprites clipping and st
     let p = (175 * SCREEN_W + 10) * 4
     assert fb_no_spr.rgba[p] == 120
 }
+
+priv fn make_solid_patch(name: str, w: u16, h: u16, lo: i16, to: i16, color: u8) -> Patch {
+    let total = w.to_u64() * h.to_u64()
+    Patch {
+        name: name.clone()
+        width: w
+        height: h
+        left_offset: lo
+        top_offset: to
+        pixels: Vec.filled<u8>(total, color)
+        opaque: Vec.filled<u8>(total, 1)
+    }
+}
+
+priv fn make_solid_tex(name: str, w: u16, h: u16, color: u8) -> Texture {
+    let total = w.to_u64() * h.to_u64()
+    Texture {
+        name: name.clone()
+        width: w
+        height: h
+        pixels: Vec.filled<u8>(total, color)
+        opaque: Vec.filled<u8>(total, 1)
+    }
+}
+
+priv fn make_identity_palette() -> Vec<Rgb> {
+    let pal: Vec<Rgb> = []
+    for i in 0..256 {
+        let v = i.to_u8()
+        pal.push(Rgb { r: v, g: v, b: v })
+    }
+    pal
+}
+
+test "2-sided open portal clips sprites vertically without zbuf horizontal cutoff" {
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else {
+        assert false
+        return
+    }
+    let map = wad.load_map(midx)?
+
+    let pal = make_identity_palette()
+    let colormaps: Vec<u8> = Vec.with_capacity<u8>(34 * 256)
+    for _ in 0..34 {
+        for c in 0..256 {
+            colormaps.push(c.to_u8())
+        }
+    }
+    // Distinct bright sprite (color 240), 32x40 centered at left_offset=16, top_offset=40
+    let sprites_store: Vec<Patch> = [make_solid_patch("POSSA1", 32, 40, 16, 40, 240)]
+    let sprite_index: Map<str, u64> = Map.new()
+    sprite_index.insert("POSSA1", 0)
+
+    let assets = AssetStore {
+        palette: pal.clone()
+        palettes: [pal]
+        colormaps
+        has_colormap: true
+        textures: [
+            make_solid_tex("STARTAN3", 64, 64, 50),
+            make_solid_tex("STEPTOP", 64, 64, 70),
+            make_solid_tex("STEP2", 64, 64, 90)
+        ]
+        tex_index: Map.new()
+        flats: []
+        flat_index: Map.new()
+        sprites: sprites_store
+        sprite_index
+        sprite_lookup: Map.new()
+        patches: []
+        patch_index: Map.new()
+        sky_tex: .None
+    }
+    assets.tex_index.insert("STARTAN3", 0)
+    assets.tex_index.insert("STEPTOP", 1)
+    assets.tex_index.insert("STEP2", 2)
+
+    // Viewer at (90, -160) looking North (+Y) through the open 2-sided portal into north chamber (sector 1, y >= 128)
+    // Demo WAD sector 0 = [0..128], sector 1 = [16..112] (both upper wall and lower step!)
+    let heights = SectorHeights.from_map(map)
+    let weapon = RenderWeapon { sprite_name: "", bob_x: 0.0, bob_y: 0.0, flash_sprite: "" }
+    let hud = RenderHud {
+        health: 100
+        armor: 0
+        ammo: 50
+        weapon: 2
+        keys_mask: 0
+        pain_timer: 0
+        pickup_timer: 0
+        kills: 0
+        total_monsters: 0
+        level_name: "E1M1"
+    }
+    let scratch = RenderScratch.new()
+    let fb_base = Framebuffer.new()
+    let fb_open = Framebuffer.new()
+    let fb_closed = Framebuffer.new()
+
+    render_frame_full(map, assets, 90.0, -160.0, 41.0, HALF_PI, heights, [], weapon, hud, mut scratch, mut fb_base)
+
+    // Sprite standing inside north chamber behind the open 2-sided portal (y = 200, z = 16)
+    let spr_in_chamber: Vec<RenderSprite> = [
+        RenderSprite { x: 90.0, y: 200.0, z: 16.0, sprite_name: "POSSA1", flip: false, light_override: 255 }
+    ]
+    render_frame_full(map, assets, 90.0, -160.0, 41.0, HALF_PI, heights, spr_in_chamber, weapon, hud, mut scratch, mut fb_open)
+
+    // Sprite MUST be visible across both left and right halves of screen center (never vertically sliced off!)
+    let left_hits: u64 = 0
+    let right_hits: u64 = 0
+    for y in 60..110 {
+        for x in 154..160 {
+            let p = (y * SCREEN_W + x) * 4
+            if fb_open.rgba[p] == 240 { left_hits += 1 }
+        }
+        for x in 160..166 {
+            let p = (y * SCREEN_W + x) * 4
+            if fb_open.rgba[p] == 240 { right_hits += 1 }
+        }
+    }
+    assert left_hits > 20
+    assert right_hits > 20
+
+    // Now close the 2-sided portal (door closed: sector 1 ceiling == floor) -> sprite MUST be completely occluded
+    heights.ceils[1] = heights.floors[1]
+    let fb_base_closed = Framebuffer.new()
+    render_frame_full(map, assets, 90.0, -160.0, 41.0, HALF_PI, heights, [], weapon, hud, mut scratch, mut fb_base_closed)
+    render_frame_full(map, assets, 90.0, -160.0, 41.0, HALF_PI, heights, spr_in_chamber, weapon, hud, mut scratch, mut fb_closed)
+    assert fb_closed.hash_fnv1a() == fb_base_closed.hash_fnv1a()
+}
+
+test "authentic weapon positioning, optional crosshair, and full 1:1 STBAR HUD" {
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else {
+        assert false
+        return
+    }
+    let map = wad.load_map(midx)?
+
+    let pal = make_identity_palette()
+    let colormaps: Vec<u8> = Vec.with_capacity<u8>(34 * 256)
+    for row in 0..34 {
+        let dim = if row < 32 { row * 4 } else { 0 }
+        for c in 0..256 {
+            colormaps.push(if c > dim { (c - dim).to_u8() } else { 0 })
+        }
+    }
+
+    // Authentic PISGA0 dimensions (57x62, lo=-126, to=-106) and PISFA0 (41x38, lo=-140, to=-66)
+    let sprites_store: Vec<Patch> = [
+        make_solid_patch("PISGA0", 57, 62, -126, -106, 200),
+        make_solid_patch("PISFA0", 41, 38, -140, -66, 250)
+    ]
+    let sprite_index: Map<str, u64> = Map.new()
+    sprite_index.insert("PISGA0", 0)
+    sprite_index.insert("PISFA0", 1)
+
+    // Synthetic STBAR + digits + ARMS + faces (with authentic V_DrawPatch negative offsets on face)
+    let patches: Vec<Patch> = []
+    let patch_index: Map<str, u64> = Map.new()
+
+    patch_index.insert("STBAR", patches.len())
+    patches.push(make_solid_patch("STBAR", 320, 32, 0, 0, 80))
+
+    patch_index.insert("STARMS", patches.len())
+    patches.push(make_solid_patch("STARMS", 40, 32, 0, 0, 85))
+
+    for d in 0..10 {
+        patch_index.insert("STTNUM$d", patches.len())
+        patches.push(make_solid_patch("STTNUM$d", 14, 16, 0, 0, (180 + d).to_u8()))
+        patch_index.insert("STYSNUM$d", patches.len())
+        patches.push(make_solid_patch("STYSNUM$d", 4, 6, 0, 0, (220 + d).to_u8()))
+        patch_index.insert("STGNUM$d", patches.len())
+        patches.push(make_solid_patch("STGNUM$d", 4, 6, 0, 0, (110 + d).to_u8()))
+    }
+
+    patch_index.insert("STFST01", patches.len())
+    patches.push(make_solid_patch("STFST01", 24, 29, -5, -2, 160))
+    patch_index.insert("STFST00", patches.len())
+    patches.push(make_solid_patch("STFST00", 24, 29, -5, -2, 162))
+    patch_index.insert("STFDEAD0", patches.len())
+    patches.push(make_solid_patch("STFDEAD0", 24, 31, -5, -1, 140))
+
+    let assets = AssetStore {
+        palette: pal.clone()
+        palettes: [pal]
+        colormaps
+        has_colormap: true
+        textures: []
+        tex_index: Map.new()
+        flats: []
+        flat_index: Map.new()
+        sprites: sprites_store
+        sprite_index
+        sprite_lookup: Map.new()
+        patches
+        patch_index
+        sky_tex: .None
+    }
+
+    let heights = SectorHeights.from_map(map)
+    let weapon = RenderWeapon { sprite_name: "PISGA0", bob_x: 0.0, bob_y: 0.0, flash_sprite: "PISFA0" }
+    let hud = RenderHud {
+        health: 100
+        armor: 25
+        ammo: 50
+        weapon: 2
+        keys_mask: 0
+        pain_timer: 0
+        pickup_timer: 0
+        kills: 0
+        total_monsters: 0
+        level_name: "E1M1"
+        bullets: 50
+        shells: 8
+        rockets: 2
+        cells: 40
+        max_bullets: 200
+        max_shells: 50
+        max_rockets: 50
+        max_cells: 300
+        owned_weapons: (1 << 1) | (1 << 2) | (1 << 3)
+        tick: 0
+        alive: true
+        show_crosshair: false
+    }
+    let scratch = RenderScratch.new()
+    let fb = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], weapon, hud, mut scratch, mut fb)
+
+    // 1. Pistol sits at dx = -(-126) = 126, dy = 16 - (-106) = 122 (clipped cleanly above y=168!)
+    let p_gun = (130 * SCREEN_W + 140) * 4
+    assert fb.rgba[p_gun] == 200
+    // Fullbright muzzle flash at dx = 140, dy = 16 - (-66) = 82 (cm_row = 0 -> exact color 250!)
+    let p_flash = (90 * SCREEN_W + 150) * 4
+    assert fb.rgba[p_flash] == 250
+    // Weapon never bleeds onto STBAR (y = 168)
+    let p_stbar = (168 * SCREEN_W + 140) * 4
+    assert fb.rgba[p_stbar] == 85 // STARMS at x=104..144
+
+    // 2. ARMS 2 & 3 owned -> STYSNUM (222, 223); ARMS 4 not owned -> STGNUM (114)
+    assert fb.rgba[(173 * SCREEN_W + 112) * 4] == 222
+    assert fb.rgba[(173 * SCREEN_W + 124) * 4] == 223
+    assert fb.rgba[(173 * SCREEN_W + 136) * 4] == 114
+
+    // 3. Right-side BULL (50/200) at y=173, x=288 & x=314 (4px wide digits: '0' at 284..287, '5' at 280..283)
+    assert fb.rgba[(174 * SCREEN_W + 285) * 4] == 220 // STYSNUM0
+    assert fb.rgba[(174 * SCREEN_W + 281) * 4] == 225 // STYSNUM5
+    assert fb.rgba[(174 * SCREEN_W + 303) * 4] == 222 // '2' of 200 at 302..305
+
+    // 4. Doomguy face at (143 - (-5) = 148, 168 - (-2) = 170) uses STFST01 (color 160) at tick=0
+    assert fb.rgba[(172 * SCREEN_W + 150) * 4] == 160
+
+    // 5. Look direction changes at tick=35 (phase 1 -> STFST00 color 162), dead uses STFDEAD0 (color 140)
+    let hud_look = RenderHud { tick: 35, ..hud.clone() }
+    let fb_look = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], weapon, hud_look, mut scratch, mut fb_look)
+    assert fb_look.rgba[(172 * SCREEN_W + 150) * 4] == 162
+
+    let hud_dead = RenderHud { alive: false, health: 0, ..hud.clone() }
+    let fb_dead = Framebuffer.new()
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], weapon, hud_dead, mut scratch, mut fb_dead)
+    assert fb_dead.rgba[(172 * SCREEN_W + 150) * 4] == 140
+
+    // 6. Crosshair off by default, visible when show_crosshair == true
+    let fb_nocross = Framebuffer.new()
+    let fb_cross = Framebuffer.new()
+    let no_wpn = RenderWeapon { sprite_name: "", bob_x: 0.0, bob_y: 0.0, flash_sprite: "" }
+    let hud_cross = RenderHud { show_crosshair: true, ..hud.clone() }
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], no_wpn, hud, mut scratch, mut fb_nocross)
+    render_frame_full(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, [], no_wpn, hud_cross, mut scratch, mut fb_cross)
+    assert fb_cross.hash_fnv1a() != fb_nocross.hash_fnv1a()
+    let p_ch = (84 * SCREEN_W + 162) * 4
+    assert fb_cross.rgba[p_ch] == 230
+    assert fb_cross.rgba[p_ch + 1] == 64
+}
+
+test "switch partner lookup, dynamic sector lights, and 8-tic texture and flat animations" {
+    assert find_switch_partner("SW1BRCOM") == .Some("SW2BRCOM")
+    assert find_switch_partner("sw2exit") == .Some("SW1EXIT")
+    assert find_switch_partner("STARTAN3") == .None
+    assert find_switch_partner("SW3BAD") == .None
+
+    let wad = parse_wad(build_demo_wad())?
+    let .Some(midx) = wad.find_first_map() else {
+        assert false
+        return
+    }
+    let map = wad.load_map(midx)?
+
+    // Mutate sector 0 floor to NUKAGE1 and a visible wall to SW1BRCOM / SLADRIP1 for testing
+    map.sectors[0].floor_tex = "NUKAGE1"
+    for i in 0..map.sidedefs.len() {
+        if map.sidedefs[i].middle_tex == "STARTAN3" {
+            map.sidedefs[i].middle_tex = "SW1BRCOM"
+        }
+    }
+
+    let pal = make_identity_palette()
+    let colormaps: Vec<u8> = Vec.with_capacity<u8>(34 * 256)
+    for row in 0..34 {
+        let dim = if row < 32 { row * 6 } else { 0 }
+        for c in 0..256 {
+            colormaps.push(if c > dim { (c - dim).to_u8() } else { 0 })
+        }
+    }
+
+    let textures: Vec<Texture> = [
+        make_solid_tex("SW1BRCOM", 64, 64, 180),
+        make_solid_tex("SW2BRCOM", 64, 64, 240)
+    ]
+    let tex_index: Map<str, u64> = Map.new()
+    tex_index.insert("SW1BRCOM", 0)
+    tex_index.insert("SW2BRCOM", 1)
+
+    let flats: Vec<Flat> = [
+        Flat { name: "NUKAGE1", pixels: Vec.filled<u8>(4096, 100) },
+        Flat { name: "NUKAGE2", pixels: Vec.filled<u8>(4096, 150) },
+        Flat { name: "NUKAGE3", pixels: Vec.filled<u8>(4096, 200) }
+    ]
+    let flat_index: Map<str, u64> = Map.new()
+    flat_index.insert("NUKAGE1", 0)
+    flat_index.insert("NUKAGE2", 1)
+    flat_index.insert("NUKAGE3", 2)
+
+    let assets = AssetStore {
+        palette: pal.clone()
+        palettes: [pal]
+        colormaps
+        has_colormap: true
+        textures
+        tex_index
+        flats
+        flat_index
+        sprites: []
+        sprite_index: Map.new()
+        sprite_lookup: Map.new()
+        patches: []
+        patch_index: Map.new()
+        sky_tex: .None
+        flat_anim_group: [0, 0, 0]
+        flat_anim_pos: [0, 1, 2]
+        flat_anim_seqs: [[0, 1, 2]]
+    }
+
+    assert assets.animated_flat_id(0, 0) == 0
+    assert assets.animated_flat_id(0, 1) == 1
+    assert assets.animated_flat_id(0, 2) == 2
+    assert assets.animated_flat_id(0, 3) == 0
+    assert assets.find_switch_partner_id("SW1BRCOM") == .Some(1)
+
+    let heights = SectorHeights.from_map(map)
+    let weapon = RenderWeapon { sprite_name: "", bob_x: 0.0, bob_y: 0.0, flash_sprite: "" }
+    let hud0 = RenderHud {
+        health: 100
+        armor: 0
+        ammo: 50
+        weapon: 2
+        keys_mask: 0
+        pain_timer: 0
+        pickup_timer: 0
+        kills: 0
+        total_monsters: 0
+        level_name: "E1M1"
+        tick: 0
+    }
+    let hud8 = RenderHud { tick: 8, ..hud0.clone() }
+    let hud24 = RenderHud { tick: 24, ..hud0.clone() }
+
+    let scratch = RenderScratch.new()
+    let fb_t0 = Framebuffer.new()
+    let fb_t8 = Framebuffer.new()
+    let fb_t24 = Framebuffer.new()
+    let fb_dim = Framebuffer.new()
+    let fb_sw = Framebuffer.new()
+
+    let lights_norm: Vec<i16> = Vec.filled<i16>(map.sectors.len(), 255)
+    let lights_dark: Vec<i16> = Vec.filled<i16>(map.sectors.len(), 64)
+    let sw_off: Vec<u8> = Vec.filled<u8>(map.sidedefs.len(), 0)
+    let sw_on: Vec<u8> = Vec.filled<u8>(map.sidedefs.len(), 1)
+
+    render_frame_ex(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, lights_norm, sw_off, [], weapon, hud0, mut scratch, mut fb_t0)
+    render_frame_ex(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, lights_norm, sw_off, [], weapon, hud8, mut scratch, mut fb_t8)
+    render_frame_ex(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, lights_norm, sw_off, [], weapon, hud24, mut scratch, mut fb_t24)
+
+    // 8-tic flat animation changes pixels at tick 8 and cycles identically back at tick 24 (3 frames * 8 tics)
+    assert fb_t8.hash_fnv1a() != fb_t0.hash_fnv1a()
+    assert fb_t24.hash_fnv1a() == fb_t0.hash_fnv1a()
+
+    // Dynamic sector light override darkens the scene
+    render_frame_ex(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, lights_dark, sw_off, [], weapon, hud0, mut scratch, mut fb_dim)
+    assert fb_dim.hash_fnv1a() != fb_t0.hash_fnv1a()
+
+    // Switch toggle swaps SW1BRCOM -> SW2BRCOM
+    render_frame_ex(map, assets, 0.0, -160.0, 41.0, HALF_PI, heights, lights_norm, sw_on, [], weapon, hud0, mut scratch, mut fb_sw)
+    assert fb_sw.hash_fnv1a() != fb_t0.hash_fnv1a()
+}
