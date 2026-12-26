@@ -218,7 +218,8 @@
       <span class="tag">Pure Blood · caps: [] · 0-import Wasm</span>
     </div>
     <div class="toolbar">
-      <button class="primary" id="btn-freedoom" title="Fetch ./freedoom1.wad or open file picker">Load Freedoom E1M1</button>
+      <button class="primary" id="btn-doom1" title="Load official DOOM Shareware v1.9 (doom1.wad)">DOOM Shareware E1M1</button>
+      <button id="btn-freedoom" title="Load Freedoom Phase 1 (freedoom1.wad)">Freedoom E1M1</button>
       <button id="btn-open">Open .WAD</button>
       <button id="btn-demo">Built-in Demo</button>
       <button id="btn-mute" title="Toggle WebAudio SFX (M)">SFX: ON</button>
@@ -335,8 +336,30 @@
       }
     }
 
-    // Boot with built-in demo IWAD immediately (or Freedoom if served alongside)
-    loadWad(null, 'demo.wad');
+    async function tryFetchWad(candidates, label) {
+      for (const candidate of candidates) {
+        try {
+          const res = await fetch(candidate);
+          if (res.ok) {
+            const buf = new Uint8Array(await res.arrayBuffer());
+            if (buf.length > 12 && buf[0] === 0x49 && buf[1] === 0x57 && buf[2] === 0x41 && buf[3] === 0x44) {
+              loadWad(buf, label);
+              return true;
+            }
+          }
+        } catch (_) {
+          // try next candidate
+        }
+      }
+      return false;
+    }
+
+    // Boot directly into DOOM Shareware v1.9 (doom1.wad) -> Freedoom -> built-in demo IWAD
+    if (!(await tryFetchWad(['./doom1.wad', '../assets/doom1.wad'], 'doom1.wad'))) {
+      if (!(await tryFetchWad(['./freedoom1.wad', '../assets/freedoom1.wad'], 'freedoom1.wad'))) {
+        loadWad(null, 'demo.wad');
+      }
+    }
 
     // Controls state: held keys + edge-queued taps so quick presses never drop between 35Hz tics
     const keys = new Set();
@@ -452,24 +475,19 @@
       fileInput.click();
     });
 
+    document.getElementById('btn-doom1').addEventListener('click', async () => {
+      audio.unlock();
+      setNotice('Loading DOOM Shareware v1.9 (doom1.wad)...');
+      if (await tryFetchWad(['./doom1.wad', '../assets/doom1.wad'], 'doom1.wad')) return;
+      setNotice('doom1.wad not served at ./doom1.wad or ../assets/doom1.wad — select your local doom1.wad:');
+      fileInput.click();
+    });
+
     document.getElementById('btn-freedoom').addEventListener('click', async () => {
       audio.unlock();
       setNotice('Fetching Freedoom E1M1 (freedoom1.wad)...');
-      for (const candidate of ['./freedoom1.wad', '../assets/freedoom1.wad']) {
-        try {
-          const res = await fetch(candidate);
-          if (res.ok) {
-            const buf = new Uint8Array(await res.arrayBuffer());
-            if (buf.length > 12 && buf[0] === 0x49 && buf[1] === 0x57 && buf[2] === 0x41 && buf[3] === 0x44) {
-              loadWad(buf, 'freedoom1.wad');
-              return;
-            }
-          }
-        } catch (_) {
-          // try next path
-        }
-      }
-      setNotice('freedoom1.wad not served at ./freedoom1.wad — select your local freedoom1.wad file:');
+      if (await tryFetchWad(['./freedoom1.wad', '../assets/freedoom1.wad'], 'freedoom1.wad')) return;
+      setNotice('freedoom1.wad not served at ./freedoom1.wad or ../assets/freedoom1.wad — select your local freedoom1.wad:');
       fileInput.click();
     });
 

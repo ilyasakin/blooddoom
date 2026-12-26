@@ -67,10 +67,21 @@ const freedoomCases = [
   ] },
 ];
 
-function findFreedoomWad() {
+const doom1Cases = [
+  { name: 'doom1.wad E1M1: spawn frame (0 ticks)', seq: [] },
+  { name: 'doom1.wad E1M1: walk into hangar (20 ticks)', seq: Array(20).fill(FWD) },
+  { name: 'doom1.wad E1M1: sprint + fire + turn (30 ticks)', seq: [
+    ...Array(10).fill(FWD | RUN),
+    FIRE, 0, 0, FIRE, 0,
+    ...Array(8).fill(LEFT),
+    ...Array(7).fill(FWD),
+  ] },
+];
+
+function findWad(filename) {
   const candidates = [
-    join(rootDir, 'assets', 'freedoom1.wad'),
-    '/Users/ilyasakin/development/blooddoom/assets/freedoom1.wad',
+    join(rootDir, 'assets', filename),
+    `/Users/ilyasakin/development/blooddoom/assets/${filename}`,
   ];
   for (const p of candidates) {
     if (existsSync(p)) return p;
@@ -242,8 +253,23 @@ async function main() {
 
   runSuite(demoCases);
 
-  const freedoomPath = findFreedoomWad();
+  const doom1Path = findWad('doom1.wad');
   let totalCases = demoCases.length;
+  if (doom1Path) {
+    const wadBytes = readFileSync(doom1Path);
+    console.log(`\n--- DOOM Shareware v1.9 E1M1 Differential Parity (${doom1Path}, ${(wadBytes.length / 1048576).toFixed(2)} MiB) ---`);
+    totalCases += doom1Cases.length;
+    runSuite(doom1Cases, doom1Path, wadBytes);
+
+    const bench = wasm.benchmarkPersistent(wadBytes, 60);
+    console.log(
+      `\n  BENCH DOOM Shareware E1M1 persistent Wasm: create=${bench.createMs.toFixed(1)}ms, ` +
+      `${bench.frames} frames in ${bench.totalMs.toFixed(1)}ms ` +
+      `(${bench.avgMs.toFixed(2)} ms/frame = ${bench.fps.toFixed(1)} FPS)`
+    );
+  }
+
+  const freedoomPath = findWad('freedoom1.wad');
   if (freedoomPath) {
     const wadBytes = readFileSync(freedoomPath);
     console.log(`\n--- Freedoom E1M1 Differential Parity (${freedoomPath}, ${(wadBytes.length / 1048576).toFixed(2)} MiB) ---`);
