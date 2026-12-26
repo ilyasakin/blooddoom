@@ -49,7 +49,7 @@ pub fn Engine.from_wad_bytes(bytes: Vec<u8>) -> Engine fails { WadError } {
     let player = spawn_player(map, game.heights)
     let scratch = RenderScratch.new()
     let fb = Framebuffer.new()
-    render_engine_frame(map, assets, player, game, mut scratch, mut fb)
+    render_engine_frame(map, assets, player, game, 0, mut scratch, mut fb)
     Engine { wad, assets, map, player, game, scratch, fb, ticks: 0 }
 }
 
@@ -68,7 +68,7 @@ pub fn Engine.load_map_by_name(mut eng: Engine, name: str) -> () fails { WadErro
     eng.game = game
     eng.player = player
     eng.ticks = 0
-    render_engine_frame(eng.map, eng.assets, eng.player, eng.game, mut eng.scratch, mut eng.fb)
+    render_engine_frame(eng.map, eng.assets, eng.player, eng.game, eng.ticks, mut eng.scratch, mut eng.fb)
 }
 
 pub fn Engine.step(mut eng: Engine, input_mask: u32) -> () {
@@ -89,7 +89,7 @@ pub fn Engine.step_ex_norender(mut eng: Engine, input_mask: u32, turn_mrad: i32)
 }
 
 pub fn Engine.render(mut eng: Engine) -> () {
-    render_engine_frame(eng.map, eng.assets, eng.player, eng.game, mut eng.scratch, mut eng.fb)
+    render_engine_frame(eng.map, eng.assets, eng.player, eng.game, eng.ticks, mut eng.scratch, mut eng.fb)
 }
 
 /// Renders at an interpolated sub-tic camera pose (`alpha` in `[0, 1]`) plus
@@ -114,6 +114,7 @@ pub fn Engine.render_interp(mut eng: Engine, alpha: f64, extra_yaw_mrad: i32) ->
         eng.assets,
         p,
         eng.game,
+        eng.ticks,
         ix,
         iy,
         iview_z,
@@ -189,6 +190,7 @@ priv fn render_engine_frame(
     assets: AssetStore,
     player: Player,
     game: GameState,
+    ticks: u64,
     mut scratch: RenderScratch,
     mut fb: Framebuffer
 ) -> () {
@@ -198,6 +200,7 @@ priv fn render_engine_frame(
         assets,
         player,
         game,
+        ticks,
         player.x,
         player.y,
         player.view_z,
@@ -214,6 +217,7 @@ priv fn render_engine_frame_at(
     assets: AssetStore,
     player: Player,
     game: GameState,
+    ticks: u64,
     cam_x: f64,
     cam_y: f64,
     cam_view_z: f64,
@@ -232,6 +236,8 @@ priv fn render_engine_frame_at(
     }
     let pain_u8: u8 = if player.pain_timer > 255 { 255 } else { player.pain_timer.to_u8() }
     let pickup_u8: u8 = if player.pickup_timer > 255 { 255 } else { player.pickup_timer.to_u8() }
+    let max_rockets: i32 = if player.has_backpack { 100 } else { 50 }
+    let max_cells: i32 = if player.has_backpack { 600 } else { 300 }
     let hud = RenderHud {
         health: player.health
         armor: player.armor
@@ -243,8 +249,20 @@ priv fn render_engine_frame_at(
         kills: game.kills
         total_monsters: game.total_monsters
         level_name: map.name.clone()
+        bullets: player.bullets
+        shells: player.shells
+        rockets: player.rockets
+        cells: player.cells
+        max_bullets: player_max_bullets(player)
+        max_shells: player_max_shells(player)
+        max_rockets
+        max_cells
+        owned_weapons: player.weapons_owned
+        tick: ticks
+        alive: player.alive
+        show_crosshair: false
     }
-    render_frame_full(
+    render_frame_ex(
         map,
         assets,
         cam_x,
@@ -252,6 +270,8 @@ priv fn render_engine_frame_at(
         cam_view_z,
         cam_angle,
         game.heights,
+        game.sector_lights,
+        game.switch_toggled,
         sprites,
         weapon,
         hud,

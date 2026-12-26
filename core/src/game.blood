@@ -1504,18 +1504,10 @@ priv fn step_sector_thinkers(map: MapData, player: Player, mut game: GameState) 
     }
 }
 
-priv fn has_switch_prefix(name: str) -> bool {
-    if name.len() < 3 {
-        return false
-    }
-    let b0 = name.byte(0)
-    let b1 = name.byte(1)
-    let b2 = name.byte(2)
-    (b0 == 'S' || b0 == 's') && (b1 == 'W' || b1 == 'w') && (b2 == '1' || b2 == '2')
-}
-
 priv fn sidedef_has_switch_tex(sd: Sidedef) -> bool {
-    has_switch_prefix(sd.upper_tex) || has_switch_prefix(sd.middle_tex) || has_switch_prefix(sd.lower_tex)
+    find_switch_partner(sd.upper_tex).is_some()
+        || find_switch_partner(sd.middle_tex).is_some()
+        || find_switch_partner(sd.lower_tex).is_some()
 }
 
 priv fn is_switch_busy(map: MapData, game: GameState, ld_idx: u64) -> bool {
