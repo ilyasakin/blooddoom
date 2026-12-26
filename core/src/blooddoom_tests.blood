@@ -59,7 +59,7 @@ test "step-up onto raised north chamber and gravity drop-off" {
     assert eng.player.z == 24.0
 
     // Walk back south off the 24-unit ledge and verify smooth gravity drop-off back to z = 0
-    for _ in 0..25 {
+    for _ in 0..32 {
         eng.step(INPUT_BACK)
     }
     assert eng.player.y < 100.0
@@ -353,6 +353,330 @@ test "walk-over trigger activates lift and exit" {
     assert eng.map.name == "E1M2"
 }
 
+test "authentic DOOM momentum friction strafe-run and diagonal wall slide" {
+    let eng = Engine.from_demo()?
+    // Accelerate forward for 8 ticks, then release keys and verify 0.90625 momentum coasting
+    for _ in 0..8 {
+        eng.step_ex_norender(INPUT_FORWARD, 0)
+    }
+    let y_release = eng.player.y
+    let vy_release = eng.player.vy
+    assert vy_release > 3.0
+
+    eng.step_ex_norender(0, 0)
+    assert eng.player.y > y_release
+    assert eng.player.vy < vy_release
+    assert eng.player.vy > 0.0
+
+    // Eventually friction brings player to a clean stop
+    for _ in 0..80 {
+        eng.step_ex_norender(0, 0)
+    }
+    assert eng.player.vx == 0.0
+    assert eng.player.vy == 0.0
+
+    // Verify SR40 strafe-running reaches higher speed than forward-only running
+    let e_fwd = Engine.from_demo()?
+    let e_sr = Engine.from_demo()?
+    for _ in 0..10 {
+        e_fwd.step_ex_norender(INPUT_FORWARD | INPUT_RUN, 0)
+        e_sr.step_ex_norender(INPUT_FORWARD | INPUT_STRAFE_RIGHT | INPUT_RUN, 0)
+    }
+    let sp_fwd = det_sqrt(e_fwd.player.vx * e_fwd.player.vx + e_fwd.player.vy * e_fwd.player.vy)
+    let sp_sr = det_sqrt(e_sr.player.vx * e_sr.player.vx + e_sr.player.vy * e_sr.player.vy)
+    assert sp_sr > sp_fwd * 1.15
+
+    // Verify smooth tangent sliding along a 45-degree diagonal wall
+    let diag = Engine.from_wad_bytes(build_diagonal_wall_test_wad())?
+    let x0 = diag.player.x
+    let y0 = diag.player.y
+    // Walk straight North into the 45-degree wall sloping North-East: player should slide +X and +Y!
+    for _ in 0..25 {
+        diag.step_ex_norender(INPUT_FORWARD, 0)
+    }
+    assert diag.player.x > x0 + 20.0
+    assert diag.player.y > y0 + 20.0
+}
+
+test "blinking strobing glowing and fire flicker sector light thinkers" {
+    let eng = Engine.from_wad_bytes(build_light_specials_test_wad())?
+    // Sector 0: base dark room (light=96)
+    // Sector 1: special 8 (glow, light=200 -> oscillates between 96 and 200)
+    // Sector 2: special 12 (sync slow strobe, light=224 -> drops to 96, flashes 224)
+    // Sector 3: special 13 (sync fast strobe, light=224)
+    // Sector 4: special 1 (random blink, light=200)
+    // Sector 5: special 17 (fire flicker, light=200)
+    assert eng.game.sector_lights.len() == 6
+    let saw_glow_dim = false
+    let saw_glow_rise = false
+    let prev_glow = eng.game.sector_lights[1]
+    let saw_sync_slow_dark = false
+    let saw_sync_slow_bright = false
+    let saw_sync_fast_dark = false
+    let saw_blink_dark = false
+    let saw_fire_change = false
+
+    for _ in 0..100 {
+        eng.step_ex_norender(0, 0)
+        let gl = eng.game.sector_lights[1]
+        if gl < prev_glow { saw_glow_dim = true }
+        if gl > prev_glow { saw_glow_rise = true }
+        prev_glow = gl
+
+        if eng.game.sector_lights[2] == 96 { saw_sync_slow_dark = true }
+        if eng.game.sector_lights[2] == 224 { saw_sync_slow_bright = true }
+        if eng.game.sector_lights[3] == 96 { saw_sync_fast_dark = true }
+        if eng.game.sector_lights[4] == 96 { saw_blink_dark = true }
+        if eng.game.sector_lights[5] < 200 { saw_fire_change = true }
+    }
+    assert saw_glow_dim
+    assert saw_glow_rise
+    assert saw_sync_slow_dark
+    assert saw_sync_slow_bright
+    assert saw_sync_fast_dark
+    assert saw_blink_dark
+    assert saw_fire_change
+}
+
+test "switch texture toggles on USE and repeatable SR switch reverts after 35 tics" {
+    let eng = Engine.from_wad_bytes(build_switch_toggle_test_wad())?
+    // Sidedef 1 has SW1BRCOM on linedef special=62 (SR lift, repeatable)
+    assert eng.game.switch_toggled[1] == 0
+    eng.step_ex_norender(INPUT_USE, 0)
+    assert eng.game.switch_toggled[1] == 1
+
+    // Stays toggled across 34 total tics (press tic + 33 subsequent tics)
+    for _ in 0..33 {
+        eng.step_ex_norender(0, 0)
+    }
+    assert eng.game.switch_toggled[1] == 1
+
+    // Reverts on the 35th tic total with switch sound
+    eng.step_ex_norender(0, 0)
+    assert eng.game.switch_toggled[1] == 0
+    assert (eng.game.sound_events & SFX_SWITCH) != 0
+}
+
+test "vertical hitscan auto-aim hits Imp on high ledge and respects closed doors" {
+    let eng = Engine.from_wad_bytes(build_ledge_autoaim_test_wad())?
+    // Player at (0, -100, z=0) facing North toward an elevated ledge at y=0 (floor=64, ceil=192)
+    // Spawn an Imp standing on the high ledge at (0, 60, z=64)
+    if make_mobj(MT_IMP, 0.0, 60.0, 64.0, -HALF_PI, false) is .Some(imp) {
+        eng.game.mobjs.push(imp)
+        eng.game.total_monsters += 1
+    }
+    let hp0 = eng.game.mobjs[0].hp
+    eng.step_ex_norender(INPUT_FIRE, 0)
+    assert eng.game.mobjs[0].hp < hp0
+
+    // Now test closed door occlusion: target behind closed door (ceil=0) must NOT be hit!
+    let d = Engine.from_wad_bytes(build_gameplay_test_wad())?
+    if make_mobj(MT_IMP, 0.0, 80.0, 0.0, -HALF_PI, false) is .Some(imp2) {
+        d.game.mobjs.push(imp2)
+        d.game.total_monsters += 1
+    }
+    let hp_door0 = d.game.mobjs[0].hp
+    d.step_ex_norender(INPUT_FIRE, 0)
+    assert d.game.mobjs[0].hp == hp_door0
+}
+
+test "step_ex_norender render_interp and status_json_fast are fast and exact" {
+    let e_full = Engine.from_demo()?
+    let e_fast = Engine.from_demo()?
+
+    for _ in 0..6 {
+        e_full.step_ex(INPUT_FORWARD | INPUT_RUN, 15)
+        e_fast.step_ex_norender(INPUT_FORWARD | INPUT_RUN, 15)
+    }
+    e_fast.render()
+    assert e_full.frame_hash() == e_fast.frame_hash()
+    assert e_full.status_json() == e_fast.status_json()
+
+    // status_json_fast skips the 256KB hash (frame_hash == 0) while keeping all gameplay fields identical
+    let st_full = e_fast.status()
+    let st_fast = e_fast.status_fast()
+    assert st_fast.frame_hash == 0
+    assert st_fast.ticks == st_full.ticks
+    assert st_fast.player_x == st_full.player_x
+    assert st_fast.player_y == st_full.player_y
+    assert st_fast.health == st_full.health
+    assert e_fast.status_json_fast().contains("\"frame_hash\":0")
+
+    // render_interp(1.0, 0) matches render() bit-identically
+    let h_exact = e_fast.frame_hash()
+    e_fast.render_interp(1.0, 0)
+    assert e_fast.frame_hash() == h_exact
+
+    // render_interp(0.5, 0) and extra yaw render distinct intermediate frames without mutating state
+    let px0 = e_fast.player.x
+    let py0 = e_fast.player.y
+    let ang0 = e_fast.player.angle
+    let t0 = e_fast.ticks
+    e_fast.render_interp(0.5, 0)
+    let h_mid = e_fast.frame_hash()
+    assert h_mid != h_exact
+    e_fast.render_interp(1.0, 120)
+    let h_yaw = e_fast.frame_hash()
+    assert h_yaw != h_exact
+    assert e_fast.player.x == px0
+    assert e_fast.player.y == py0
+    assert e_fast.player.angle == ang0
+    assert e_fast.ticks == t0
+}
+
+priv fn build_diagonal_wall_test_wad() -> Vec<u8> {
+    let things = std.bytes.Bytes.new()
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, -40)
+    t_push_i16(mut things, 90)
+    t_push_u16(mut things, 1)
+    t_push_u16(mut things, 7)
+
+    // Room with a 45-degree diagonal wall from (-128, -128) to (128, 128) right ahead of player
+    let verts = std.bytes.Bytes.new()
+    t_push_vert(mut verts, -128, -128) // 0
+    t_push_vert(mut verts, 256, -128)  // 1
+    t_push_vert(mut verts, 256, 256)   // 2
+    t_push_vert(mut verts, 128, 128)   // 3
+
+    let sectors = std.bytes.Bytes.new()
+    t_push_sector(mut sectors, 0, 128, 0)
+
+    let sidedefs = std.bytes.Bytes.new()
+    t_push_sidedef(mut sidedefs, "STARTAN3", 0)
+
+    let linedefs = std.bytes.Bytes.new()
+    t_push_linedef(mut linedefs, 0, 1, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 1, 2, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 2, 3, 1, 0, 0, 0, 65535)
+    // 45-deg diagonal wall from (128,128) back to (-128,-128)
+    t_push_linedef(mut linedefs, 3, 0, 1, 0, 0, 0, 65535)
+
+    t_assemble_single_map_wad("E1M1", things, linedefs, sidedefs, verts, sectors)
+}
+
+priv fn build_light_specials_test_wad() -> Vec<u8> {
+    let things = std.bytes.Bytes.new()
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, 90)
+    t_push_u16(mut things, 1)
+    t_push_u16(mut things, 7)
+
+    let verts = std.bytes.Bytes.new()
+    t_push_vert(mut verts, -128, -128) // 0
+    t_push_vert(mut verts, 128, -128)  // 1
+    t_push_vert(mut verts, 128, 128)   // 2
+    t_push_vert(mut verts, -128, 128)  // 3
+    t_push_vert(mut verts, 0, 0)       // 4
+    t_push_vert(mut verts, 64, 0)      // 5
+
+    let sectors = std.bytes.Bytes.new()
+    t_push_sector_ex(mut sectors, 0, 128, 96, 0, 0)   // 0: base dark neighbor
+    t_push_sector_ex(mut sectors, 0, 128, 200, 8, 0)  // 1: glow
+    t_push_sector_ex(mut sectors, 0, 128, 224, 12, 0) // 2: sync slow strobe
+    t_push_sector_ex(mut sectors, 0, 128, 224, 13, 0) // 3: sync fast strobe
+    t_push_sector_ex(mut sectors, 0, 128, 200, 1, 0)  // 4: random blink
+    t_push_sector_ex(mut sectors, 0, 128, 200, 17, 0) // 5: fire flicker
+
+    let sidedefs = std.bytes.Bytes.new()
+    t_push_sidedef(mut sidedefs, "STARTAN3", 0) // 0
+    t_push_sidedef(mut sidedefs, "STARTAN3", 1) // 1
+    t_push_sidedef(mut sidedefs, "STARTAN3", 2) // 2
+    t_push_sidedef(mut sidedefs, "STARTAN3", 3) // 3
+    t_push_sidedef(mut sidedefs, "STARTAN3", 4) // 4
+    t_push_sidedef(mut sidedefs, "STARTAN3", 5) // 5
+
+    let linedefs = std.bytes.Bytes.new()
+    t_push_linedef(mut linedefs, 0, 1, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 1, 2, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 2, 3, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 3, 0, 1, 0, 0, 0, 65535)
+    // Two-sided portals connecting sector 0 (light 96) to sectors 1..5
+    t_push_linedef(mut linedefs, 4, 5, 4, 0, 0, 0, 1)
+    t_push_linedef(mut linedefs, 4, 5, 4, 0, 0, 0, 2)
+    t_push_linedef(mut linedefs, 4, 5, 4, 0, 0, 0, 3)
+    t_push_linedef(mut linedefs, 4, 5, 4, 0, 0, 0, 4)
+    t_push_linedef(mut linedefs, 4, 5, 4, 0, 0, 0, 5)
+
+    t_assemble_single_map_wad("E1M1", things, linedefs, sidedefs, verts, sectors)
+}
+
+priv fn build_switch_toggle_test_wad() -> Vec<u8> {
+    let things = std.bytes.Bytes.new()
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, 90)
+    t_push_u16(mut things, 1)
+    t_push_u16(mut things, 7)
+
+    let verts = std.bytes.Bytes.new()
+    t_push_vert(mut verts, -128, -128) // 0
+    t_push_vert(mut verts, 128, -128)  // 1
+    t_push_vert(mut verts, 128, 32)    // 2
+    t_push_vert(mut verts, -128, 32)   // 3
+    t_push_vert(mut verts, 128, 160)   // 4
+    t_push_vert(mut verts, -128, 160)  // 5
+
+    let sectors = std.bytes.Bytes.new()
+    t_push_sector(mut sectors, 0, 128, 0)
+    t_push_sector(mut sectors, 64, 192, 1)
+
+    let sidedefs = std.bytes.Bytes.new()
+    t_push_sidedef(mut sidedefs, "STARTAN3", 0) // 0
+    t_push_sidedef(mut sidedefs, "SW1BRCOM", 0) // 1: switch texture on SR lift linedef
+    t_push_sidedef(mut sidedefs, "PLAT1", 1)    // 2
+
+    let linedefs = std.bytes.Bytes.new()
+    t_push_linedef(mut linedefs, 0, 1, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 1, 2, 1, 0, 0, 0, 65535)
+    // Switch linedef at y=32 (SR lift, special=62, tag=1, front sidedef=1 with SW1BRCOM)
+    t_push_linedef(mut linedefs, 3, 2, 4, 62, 1, 1, 2)
+    t_push_linedef(mut linedefs, 3, 0, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 2, 4, 1, 0, 0, 2, 65535)
+    t_push_linedef(mut linedefs, 4, 5, 1, 0, 0, 2, 65535)
+    t_push_linedef(mut linedefs, 5, 3, 1, 0, 0, 2, 65535)
+
+    t_assemble_single_map_wad("E1M1", things, linedefs, sidedefs, verts, sectors)
+}
+
+priv fn build_ledge_autoaim_test_wad() -> Vec<u8> {
+    let things = std.bytes.Bytes.new()
+    t_push_i16(mut things, 0)
+    t_push_i16(mut things, -100)
+    t_push_i16(mut things, 90)
+    t_push_u16(mut things, 1)
+    t_push_u16(mut things, 7)
+
+    let verts = std.bytes.Bytes.new()
+    t_push_vert(mut verts, -128, -160) // 0
+    t_push_vert(mut verts, 128, -160)  // 1
+    t_push_vert(mut verts, 128, 0)     // 2
+    t_push_vert(mut verts, -128, 0)    // 3
+    t_push_vert(mut verts, 128, 160)   // 4
+    t_push_vert(mut verts, -128, 160)  // 5
+
+    let sectors = std.bytes.Bytes.new()
+    t_push_sector(mut sectors, 0, 192, 0)  // 0: lower room
+    t_push_sector(mut sectors, 64, 192, 0) // 1: high ledge (64 units up!)
+
+    let sidedefs = std.bytes.Bytes.new()
+    t_push_sidedef(mut sidedefs, "STARTAN3", 0) // 0
+    t_push_sidedef(mut sidedefs, "STARTAN3", 1) // 1
+
+    let linedefs = std.bytes.Bytes.new()
+    t_push_linedef(mut linedefs, 0, 1, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 1, 2, 1, 0, 0, 0, 65535)
+    t_push_linedef(mut linedefs, 3, 0, 1, 0, 0, 0, 65535)
+    // Two-sided ledge step at y=0 (open_bot=64, open_top=192)
+    t_push_linedef(mut linedefs, 3, 2, 4, 0, 0, 0, 1)
+    t_push_linedef(mut linedefs, 2, 4, 1, 0, 0, 1, 65535)
+    t_push_linedef(mut linedefs, 4, 5, 1, 0, 0, 1, 65535)
+    t_push_linedef(mut linedefs, 5, 3, 1, 0, 0, 1, 65535)
+
+    t_assemble_single_map_wad("E1M1", things, linedefs, sidedefs, verts, sectors)
+}
+
 priv fn build_walk_trigger_test_wad() -> Vec<u8> {
     let things = std.bytes.Bytes.new()
     t_push_i16(mut things, 0)
@@ -642,12 +966,16 @@ priv fn t_push_name8(mut b: std.bytes.Bytes, s: str) -> () {
 }
 
 priv fn t_push_sector(mut b: std.bytes.Bytes, floor: i16, ceil: i16, tag: i16) -> () {
+    t_push_sector_ex(mut b, floor, ceil, 200, 0, tag)
+}
+
+priv fn t_push_sector_ex(mut b: std.bytes.Bytes, floor: i16, ceil: i16, light: i16, special: i16, tag: i16) -> () {
     t_push_i16(mut b, floor)
     t_push_i16(mut b, ceil)
     t_push_name8(mut b, "FLOOR4_8")
     t_push_name8(mut b, "CEIL3_5")
-    t_push_i16(mut b, 200)
-    t_push_i16(mut b, 0)
+    t_push_i16(mut b, light)
+    t_push_i16(mut b, special)
     t_push_i16(mut b, tag)
 }
 
