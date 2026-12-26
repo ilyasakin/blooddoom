@@ -79,7 +79,7 @@ pub struct Mobj {
     move_count: u32
 }
 
-pub fn spawn_mobjs(map: MapData, floors: Vec<f64>) -> (Vec<Mobj>, u32) {
+pub fn spawn_mobjs(map: MapData, heights: SectorHeights) -> (Vec<Mobj>, u32) {
     let out: Vec<Mobj> = []
     let total_monsters: u32 = 0
     for t in map.things {
@@ -98,8 +98,8 @@ pub fn spawn_mobjs(map: MapData, floors: Vec<f64>) -> (Vec<Mobj>, u32) {
         }
         let px = t.x.to_f64()
         let py = t.y.to_f64()
-        let fl = if game_sector_at(map, px, py) is .Some(sidx) {
-            if sidx < floors.len() { floors[sidx] } else { 0.0 }
+        let fl = if sector_at(map, px, py) is .Some(sidx) {
+            if sidx < heights.floors.len() { heights.floors[sidx] } else { 0.0 }
         } else {
             0.0
         }
@@ -428,7 +428,7 @@ pub fn alert_monsters(map: MapData, player: Player, mut game: GameState, range: 
         let dx = player.x - m.x
         let dy = player.y - m.y
         if dx * dx + dy * dy <= r2 {
-            if game_line_of_sight(map, game.sector_floors, game.sector_ceils, m.x, m.y, player.x, player.y) {
+            if line_of_sight_with_heights(map, game.heights, m.x, m.y, player.x, player.y) {
                 m.state = AI_CHASE
                 m.state_timer = 6
                 game.mobjs[i] = m
@@ -525,7 +525,7 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
         }
 
         // Keep monster resting on dynamic sector floor
-        let (fl, _) = game_floor_ceil_at(map, game.sector_floors, game.sector_ceils, m.x, m.y)
+        let (fl, _) = game_floor_ceil_at(map, game.heights, m.x, m.y)
         m.z = fl
 
         if m.state == AI_DEAD {
@@ -555,12 +555,12 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
         let dx = player.x - m.x
         let dy = player.y - m.y
         let dist = det_sqrt(dx * dx + dy * dy)
-        let angle_to_player = game_atan2(dy, dx)
+        let angle_to_player = det_atan2(dy, dx)
 
         if m.state == AI_IDLE {
             // Staggered LOS wake-up check every 8 ticks
             if ((game.tick_count + i) % 8) == 0 && dist < 1200.0 {
-                if game_line_of_sight(map, game.sector_floors, game.sector_ceils, m.x, m.y, player.x, player.y) {
+                if line_of_sight_with_heights(map, game.heights, m.x, m.y, player.x, player.y) {
                     m.state = AI_CHASE
                     m.state_timer = 6
                     m.angle = angle_to_player
@@ -624,7 +624,7 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
         // Check ranged attack (for ranged monsters)
         let is_melee_only = m.kind == MT_DEMON || m.kind == MT_SPECTRE
         if !is_melee_only && m.attack_cd == 0 && dist < 900.0 && (game.rng.next_u8() < 24) {
-            if game_line_of_sight(map, game.sector_floors, game.sector_ceils, m.x, m.y, player.x, player.y) {
+            if line_of_sight_with_heights(map, game.heights, m.x, m.y, player.x, player.y) {
                 m.state = AI_ATTACK
                 m.state_timer = 16
                 m.frame = 0
@@ -645,8 +645,8 @@ pub fn step_ai(map: MapData, mut player: Player, mut game: GameState) -> () {
         let step_y = det_sin(m.move_dir) * spd
         let nx = m.x + step_x
         let ny = m.y + step_y
-        let can_x = !collides_world(map, game.sector_floors, game.sector_ceils, nx, m.y, m.z, m.radius, m.height, true)
-        let can_y = !collides_world(map, game.sector_floors, game.sector_ceils, m.x, ny, m.z, m.radius, m.height, true)
+        let can_x = !collides_world(map, game.heights, nx, m.y, m.z, m.radius, m.height, true)
+        let can_y = !collides_world(map, game.heights, m.x, ny, m.z, m.radius, m.height, true)
         // Don't walk right into player's center
         let p_rr = (m.radius + PLAYER_RADIUS) * (m.radius + PLAYER_RADIUS)
         let moved = false
@@ -711,7 +711,7 @@ priv fn execute_monster_attack(map: MapData, mut player: Player, mut game: GameS
 }
 
 priv fn monster_hitscan_player(map: MapData, mut player: Player, mut game: GameState, m: Mobj, angle: f64, dmg: i32) -> () {
-    let wall_dist = game_hitscan_wall_dist(map, game.sector_floors, game.sector_ceils, m.x, m.y, m.z + 32.0, angle, 1500.0)
+    let wall_dist = hitscan_wall_dist_with_heights(map, game.heights, m.x, m.y, m.z + 32.0, angle, 1500.0)
     let rdx = det_cos(angle)
     let rdy = det_sin(angle)
     let px = player.x - m.x
@@ -795,8 +795,8 @@ priv fn step_projectile(map: MapData, mut player: Player, mut game: GameState, i
     let nz = p.z + p.vz
 
     // Check wall / floor / ceiling collision
-    let (fl, ce) = game_floor_ceil_at(map, game.sector_floors, game.sector_ceils, nx, ny)
-    let hit_wall = !game_line_of_sight(map, game.sector_floors, game.sector_ceils, p.x, p.y, nx, ny)
+    let (fl, ce) = game_floor_ceil_at(map, game.heights, nx, ny)
+    let hit_wall = !line_of_sight_with_heights(map, game.heights, p.x, p.y, nx, ny)
     if hit_wall || nz <= fl || nz + p.height >= ce {
         p.state = AI_DEAD
         p.state_timer = 4
@@ -879,6 +879,27 @@ pub fn mobj_is_fullbright(m: Mobj) -> bool {
     let k = m.kind
     k == 2028 || k == 85 || k == 86 || k == 34 || k == 35 ||
     k == 44 || k == 45 || k == 46 || k == 55 || k == 56 || k == 57
+}
+
+/// Builds the list of `RenderSprite`s for all active entities in `game.mobjs`.
+pub fn build_render_sprites(assets: AssetStore, game: GameState, cam_x: f64, cam_y: f64) -> Vec<RenderSprite> {
+    let out: Vec<RenderSprite> = Vec.with_capacity<RenderSprite>(game.mobjs.len())
+    for m in game.mobjs {
+        if !m.active {
+            continue
+        }
+        let (sprite_name, flip) = resolve_mobj_sprite(assets, m, cam_x, cam_y)
+        let light_override: i16 = if mobj_is_fullbright(m) { 255 } else { -1 }
+        out.push(RenderSprite {
+            x: m.x
+            y: m.y
+            z: m.z
+            sprite_name
+            flip
+            light_override
+        })
+    }
+    out
 }
 
 /// Resolves `(sprite_lump_name, flip)` via `AssetStore.find_sprite_frame`, handling
@@ -976,7 +997,7 @@ priv fn monster_death_frame_char(kind: u16, frame: u8) -> u8 {
 }
 
 priv fn compute_doom_rotation(mx: f64, my: f64, m_angle: f64, cam_x: f64, cam_y: f64) -> u8 {
-    let ang_to_cam = game_atan2(cam_y - my, cam_x - mx)
+    let ang_to_cam = det_atan2(cam_y - my, cam_x - mx)
     // Angle relative to monster's facing direction (0 = monster facing directly at camera -> rot '1')
     let rel = wrap_angle(ang_to_cam - m_angle)
     let norm = if rel < 0.0 { rel + TAU } else { rel }

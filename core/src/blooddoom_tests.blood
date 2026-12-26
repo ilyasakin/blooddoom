@@ -84,7 +84,7 @@ test "doors block when closed and open on USE (normal and blue-keyed)" {
     for _ in 0..40 {
         eng.step(0)
     }
-    assert eng.game.sector_ceils[1] >= 56.0
+    assert eng.game.heights.ceils[1] >= 56.0
 
     // Now walk through the open door into the north room (y > 64)
     for _ in 0..35 {
@@ -100,9 +100,9 @@ test "keyed door requires matching keycard and unlocks after pickup" {
     for _ in 0..20 {
         eng.step(INPUT_FORWARD)
     }
-    let c0 = eng.game.sector_ceils[1]
+    let c0 = eng.game.heights.ceils[1]
     eng.step(INPUT_USE)
-    assert eng.game.sector_ceils[1] == c0
+    assert eng.game.heights.ceils[1] == c0
     assert (eng.game.sound_events & SFX_DOOR_OPEN) == 0
 
     // Grant blue key via pickup mobj at player's feet
@@ -119,26 +119,26 @@ test "keyed door requires matching keycard and unlocks after pickup" {
     for _ in 0..35 {
         eng.step(0)
     }
-    assert eng.game.sector_ceils[1] >= 56.0
+    assert eng.game.heights.ceils[1] >= 56.0
 }
 
 test "lift lowers waits and raises on SR switch" {
     let wad_bytes = build_lift_exit_test_wad()
     let eng = Engine.from_wad_bytes(wad_bytes)?
     // Sector 1 starts at floor = 64, tagged 1. Switch linedef (special=62, tag=1) is right in front of player.
-    assert eng.game.sector_floors[1] == 64.0
+    assert eng.game.heights.floors[1] == 64.0
     eng.step(INPUT_USE)
     assert (eng.game.sound_events & SFX_LIFT) != 0
     for _ in 0..20 {
         eng.step(0)
     }
     // Lowered to adjacent sector 0 floor (0.0)
-    assert eng.game.sector_floors[1] == 0.0
+    assert eng.game.heights.floors[1] == 0.0
     // Wait 110 ticks -> starts raising back up to 64.0
     for _ in 0..140 {
         eng.step(0)
     }
-    assert eng.game.sector_floors[1] == 64.0
+    assert eng.game.heights.floors[1] == 64.0
 }
 
 test "exit switch advances E1M1 to E1M2 preserving player inventory" {
@@ -337,12 +337,12 @@ test "walk-over trigger activates lift and exit" {
     let wad_bytes = build_walk_trigger_test_wad()
     let eng = Engine.from_wad_bytes(wad_bytes)?
     assert eng.map.name == "E1M1"
-    assert eng.game.sector_floors[1] == 64.0
+    assert eng.game.heights.floors[1] == 64.0
     // Walk North across walk-over WR lift trigger at y = -40 (special=88, tag=1)
     for _ in 0..15 {
         eng.step(INPUT_FORWARD)
     }
-    assert eng.game.sector_floors[1] < 64.0
+    assert eng.game.heights.floors[1] < 64.0
     // Continue walking North across W1 exit trigger at y = 40 (special=52)
     for _ in 0..25 {
         eng.step(INPUT_FORWARD)

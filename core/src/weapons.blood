@@ -187,7 +187,7 @@ priv fn fire_current_weapon(map: MapData, mut player: Player, mut game: GameStat
 
 priv fn fire_hitscan_ray(map: MapData, mut player: Player, mut game: GameState, angle: f64, max_dist: f64, dmg: i32) -> () {
     let eye_z = player.z + 32.0
-    let wall_dist = game_hitscan_wall_dist(map, game.sector_floors, game.sector_ceils, player.x, player.y, eye_z, angle, max_dist)
+    let wall_dist = hitscan_wall_dist_with_heights(map, game.heights, player.x, player.y, eye_z, angle, max_dist)
     let rdx = det_cos(angle)
     let rdy = det_sin(angle)
 
@@ -239,7 +239,7 @@ pub fn apply_splash_damage(
     let pdy = player.y - cy
     let pdist = det_sqrt(pdx * pdx + pdy * pdy)
     if pdist < radius {
-        if game_line_of_sight(map, game.sector_floors, game.sector_ceils, cx, cy, player.x, player.y) {
+        if line_of_sight_with_heights(map, game.heights, cx, cy, player.x, player.y) {
             let dmg = ((radius - pdist) / radius * max_dmg.to_f64()).to_i32()
             if dmg > 0 {
                 damage_player(mut player, mut game, dmg)
@@ -261,7 +261,7 @@ pub fn apply_splash_damage(
         let dy = m.y - cy
         let dist = det_sqrt(dx * dx + dy * dy)
         if dist < radius {
-            if game_line_of_sight(map, game.sector_floors, game.sector_ceils, cx, cy, m.x, m.y) {
+            if line_of_sight_with_heights(map, game.heights, cx, cy, m.x, m.y) {
                 let dmg = ((radius - dist) / radius * max_dmg.to_f64()).to_i32()
                 if dmg > 0 {
                     damage_mobj(map, mut player, mut game, i, dmg)

@@ -156,8 +156,7 @@ pub struct FloorThinker {
 }
 
 pub struct GameState {
-    sector_floors: Vec<f64>
-    sector_ceils: Vec<f64>
+    heights: SectorHeights
     doors: Vec<DoorThinker>
     lifts: Vec<LiftThinker>
     floors: Vec<FloorThinker>
@@ -175,18 +174,11 @@ pub struct GameState {
 }
 
 pub fn GameState.from_map(map: MapData) -> GameState {
-    let n_sec = map.sectors.len()
-    let sector_floors = Vec.with_capacity<f64>(n_sec)
-    let sector_ceils = Vec.with_capacity<f64>(n_sec)
-    for s in map.sectors {
-        sector_floors.push(s.floor_height.to_f64())
-        sector_ceils.push(s.ceiling_height.to_f64())
-    }
+    let heights = SectorHeights.from_map(map)
     let used_linedefs = Vec.filled<u8>(map.linedefs.len(), 0)
-    let (mobjs, total_monsters) = spawn_mobjs(map, sector_floors)
+    let (mobjs, total_monsters) = spawn_mobjs(map, heights)
     GameState {
-        sector_floors
-        sector_ceils
+        heights
         doors: []
         lifts: []
         floors: []
@@ -204,12 +196,12 @@ pub fn GameState.from_map(map: MapData) -> GameState {
     }
 }
 
-pub fn spawn_player(map: MapData, floors: Vec<f64>, ceils: Vec<f64>) -> Player {
+pub fn spawn_player(map: MapData, heights: SectorHeights) -> Player {
     for t in map.things {
         if t.kind == 1 {
             let px = t.x.to_f64()
             let py = t.y.to_f64()
-            let (fl, _) = game_floor_ceil_at(map, floors, ceils, px, py)
+            let (fl, _) = game_floor_ceil_at(map, heights, px, py)
             let rad = wrap_angle(t.angle_deg.to_f64() * PI / 180.0)
             return Player {
                 x: px
@@ -238,7 +230,7 @@ pub fn spawn_player(map: MapData, floors: Vec<f64>, ceils: Vec<f64>) -> Player {
             }
         }
     }
-    let (fl0, _) = game_floor_ceil_at(map, floors, ceils, 0.0, 0.0)
+    let (fl0, _) = game_floor_ceil_at(map, heights, 0.0, 0.0)
     Player {
         x: 0.0
         y: 0.0
@@ -376,8 +368,8 @@ pub fn step_game(map: MapData, mut player: Player, mut game: GameState, input_ma
         check_walk_triggers(map, player, mut game, old_x, old_y, player.x, player.y)
     }
 
-    // Vertical physics: sector floor/ceiling lookup, step-up <= 24, gravity drop-off
-    let (floor_h, ceil_h) = player_floor_ceil(map, game.sector_floors, game.sector_ceils, player.x, player.y)
+    // Vertical physics: sector floor/ceiling lookup via BSP, step-up <= 24, gravity drop-off
+    let (floor_h, ceil_h) = game_floor_ceil_at(map, game.heights, player.x, player.y)
     if player.z < floor_h {
         if floor_h - player.z <= MAX_STEP_HEIGHT {
             player.z = floor_h
@@ -424,7 +416,7 @@ pub fn step_game(map: MapData, mut player: Player, mut game: GameState, input_ma
 
     // Damaging floor sectors (slime / nukage)
     if on_ground && (game.tick_count % 32) == 0 {
-        if game_sector_at(map, player.x, player.y) is .Some(sidx) {
+        if sector_at(map, player.x, player.y) is .Some(sidx) {
             if sidx < map.sectors.len() {
                 let sp = map.sectors[sidx].special
                 if sp == 7 {
@@ -514,7 +506,7 @@ priv fn collect_pickups(mut player: Player, mut game: GameState) -> () {
 }
 
 priv fn collides_player(map: MapData, game: GameState, x: f64, y: f64, z: f64) -> bool {
-    if collides_world(map, game.sector_floors, game.sector_ceils, x, y, z, PLAYER_RADIUS, PLAYER_HEIGHT, false) {
+    if collides_world(map, game.heights, x, y, z, PLAYER_RADIUS, PLAYER_HEIGHT, false) {
         return true
     }
     // Check solid alive monsters and barrels
@@ -536,8 +528,7 @@ priv fn collides_player(map: MapData, game: GameState, x: f64, y: f64, z: f64) -
 
 pub fn collides_world(
     map: MapData,
-    floors: Vec<f64>,
-    ceils: Vec<f64>,
+    heights: SectorHeights,
     x: f64,
     y: f64,
     z: f64,
@@ -588,13 +579,13 @@ pub fn collides_world(
         }
         let f_sec = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_u64()
         let b_sec = map.sidedefs[ld.left_sidedef.to_u64()].sector.to_u64()
-        if f_sec >= floors.len() || b_sec >= floors.len() {
+        if f_sec >= heights.floors.len() || b_sec >= heights.floors.len() {
             continue
         }
-        let ff = floors[f_sec]
-        let fc = ceils[f_sec]
-        let bf = floors[b_sec]
-        let bc = ceils[b_sec]
+        let ff = heights.floors[f_sec]
+        let fc = heights.ceils[f_sec]
+        let bf = heights.floors[b_sec]
+        let bc = heights.ceils[b_sec]
 
         let open_top = if fc < bc { fc } else { bc }
         let open_bot = if ff > bf { ff } else { bf }
@@ -613,13 +604,6 @@ pub fn collides_world(
         }
     }
     false
-}
-
-/// Computes player's effective floor and ceiling height, considering overlapping
-/// step linedefs within PLAYER_RADIUS so standing on a step edge doesn't sink.
-priv fn player_floor_ceil(map: MapData, floors: Vec<f64>, ceils: Vec<f64>, x: f64, y: f64) -> (f64, f64) {
-    let (fl, ce) = game_floor_ceil_at(map, floors, ceils, x, y)
-    (fl, ce)
 }
 
 priv fn try_use_linedef(map: MapData, player: Player, mut game: GameState) -> bool {
@@ -915,7 +899,7 @@ priv fn check_walk_triggers(map: MapData, player: Player, mut game: GameState, x
 }
 
 priv fn trigger_door_sector(map: MapData, mut game: GameState, sec_idx: u64, stay_open: bool, speed: f64, allow_toggle: bool) -> bool {
-    if sec_idx >= game.sector_floors.len() {
+    if sec_idx >= game.heights.floors.len() {
         return false
     }
     // Check if this sector already has an active door thinker
@@ -939,9 +923,9 @@ priv fn trigger_door_sector(map: MapData, mut game: GameState, sec_idx: u64, sta
             return false
         }
     }
-    let adj_ceil = find_lowest_adjacent_ceiling(map, game.sector_ceils, sec_idx)
+    let adj_ceil = find_lowest_adjacent_ceiling(map, game.heights.ceils, sec_idx)
     let target = adj_ceil - 4.0
-    let base = game.sector_floors[sec_idx]
+    let base = game.heights.floors[sec_idx]
     let final_target = if target <= base { base + 124.0 } else { target }
     game.doors.push(DoorThinker {
         sector: sec_idx
@@ -972,11 +956,11 @@ priv fn trigger_tagged_close_doors(map: MapData, mut game: GameState, tag: u16) 
     let any = false
     for s in 0..map.sectors.len() {
         if map.sectors[s].tag == tag.to_i16() && tag != 0 {
-            let base = game.sector_floors[s]
+            let base = game.heights.floors[s]
             game.doors.push(DoorThinker {
                 sector: s
                 state: DOOR_CLOSING
-                target_ceil: game.sector_ceils[s]
+                target_ceil: game.heights.ceils[s]
                 base_ceil: base
                 speed: 2.0
                 wait_ticks: 0
@@ -1005,8 +989,8 @@ priv fn trigger_tagged_lifts(map: MapData, mut game: GameState, tag: u16, speed:
         if active {
             continue
         }
-        let high = game.sector_floors[s]
-        let low = find_lowest_adjacent_floor(map, game.sector_floors, s)
+        let high = game.heights.floors[s]
+        let low = find_lowest_adjacent_floor(map, game.heights.floors, s)
         let target_low = if low < high { low } else { high - 64.0 }
         game.lifts.push(LiftThinker {
             sector: s
@@ -1029,12 +1013,12 @@ priv fn trigger_tagged_floor_lower(map: MapData, mut game: GameState, tag: u16, 
             continue
         }
         let target = if to_lowest {
-            find_lowest_adjacent_floor(map, game.sector_floors, s)
+            find_lowest_adjacent_floor(map, game.heights.floors, s)
         } else {
-            let h = find_highest_adjacent_floor(map, game.sector_floors, s)
+            let h = find_highest_adjacent_floor(map, game.heights.floors, s)
             if plus8 { h + 8.0 } else { h }
         }
-        if target < game.sector_floors[s] {
+        if target < game.heights.floors[s] {
             game.floors.push(FloorThinker {
                 sector: s
                 target_floor: target
@@ -1053,8 +1037,8 @@ priv fn trigger_tagged_floor_raise(map: MapData, mut game: GameState, tag: u16, 
         if map.sectors[s].tag != tag.to_i16() || tag == 0 {
             continue
         }
-        let target = find_highest_adjacent_floor(map, game.sector_floors, s)
-        if target > game.sector_floors[s] {
+        let target = find_highest_adjacent_floor(map, game.heights.floors, s)
+        if target > game.heights.floors[s] {
             game.floors.push(FloorThinker {
                 sector: s
                 target_floor: target
@@ -1074,7 +1058,7 @@ priv fn trigger_build_stairs(map: MapData, mut game: GameState, tag: u16, step_h
             continue
         }
         let cur_sec = s
-        let height = game.sector_floors[cur_sec] + step_h
+        let height = game.heights.floors[cur_sec] + step_h
         let ftex = map.sectors[cur_sec].floor_tex.clone()
         game.floors.push(FloorThinker {
             sector: cur_sec
@@ -1120,18 +1104,18 @@ priv fn trigger_build_stairs(map: MapData, mut game: GameState, tag: u16, step_h
 }
 
 priv fn step_sector_thinkers(map: MapData, player: Player, mut game: GameState) -> () {
-    let player_sec = game_sector_at(map, player.x, player.y)
+    let player_sec = sector_at(map, player.x, player.y)
 
     // Doors
     for i in 0..game.doors.len() {
         let d = game.doors[i]
-        if d.state == DOOR_DONE || d.sector >= game.sector_ceils.len() {
+        if d.state == DOOR_DONE || d.sector >= game.heights.ceils.len() {
             continue
         }
         if d.state == DOOR_OPENING {
-            let nc = game.sector_ceils[d.sector] + d.speed
+            let nc = game.heights.ceils[d.sector] + d.speed
             if nc >= d.target_ceil {
-                game.sector_ceils[d.sector] = d.target_ceil
+                game.heights.ceils[d.sector] = d.target_ceil
                 if d.stay_open {
                     d.state = DOOR_DONE
                 } else {
@@ -1139,7 +1123,7 @@ priv fn step_sector_thinkers(map: MapData, player: Player, mut game: GameState) 
                     d.wait_ticks = 150
                 }
             } else {
-                game.sector_ceils[d.sector] = nc
+                game.heights.ceils[d.sector] = nc
             }
         } else if d.state == DOOR_WAITING {
             if d.wait_ticks > 0 {
@@ -1149,7 +1133,7 @@ priv fn step_sector_thinkers(map: MapData, player: Player, mut game: GameState) 
                 game.sound_events = game.sound_events | SFX_DOOR_CLOSE
             }
         } else if d.state == DOOR_CLOSING {
-            let nc = game.sector_ceils[d.sector] - d.speed
+            let nc = game.heights.ceils[d.sector] - d.speed
             // Do not crush player standing in doorway — reverse door like classic DOOM
             let blocked = if player_sec is .Some(ps) {
                 ps == d.sector && nc < player.z + PLAYER_HEIGHT
@@ -1160,10 +1144,10 @@ priv fn step_sector_thinkers(map: MapData, player: Player, mut game: GameState) 
                 d.state = DOOR_OPENING
                 game.sound_events = game.sound_events | SFX_DOOR_OPEN
             } else if nc <= d.base_ceil {
-                game.sector_ceils[d.sector] = d.base_ceil
+                game.heights.ceils[d.sector] = d.base_ceil
                 d.state = DOOR_DONE
             } else {
-                game.sector_ceils[d.sector] = nc
+                game.heights.ceils[d.sector] = nc
             }
         }
         game.doors[i] = d
@@ -1172,17 +1156,17 @@ priv fn step_sector_thinkers(map: MapData, player: Player, mut game: GameState) 
     // Lifts
     for i in 0..game.lifts.len() {
         let l = game.lifts[i]
-        if l.state == LIFT_DONE || l.sector >= game.sector_floors.len() {
+        if l.state == LIFT_DONE || l.sector >= game.heights.floors.len() {
             continue
         }
         if l.state == LIFT_LOWERING {
-            let nf = game.sector_floors[l.sector] - l.speed
+            let nf = game.heights.floors[l.sector] - l.speed
             if nf <= l.low_floor {
-                game.sector_floors[l.sector] = l.low_floor
+                game.heights.floors[l.sector] = l.low_floor
                 l.state = LIFT_WAITING
                 l.wait_ticks = 105
             } else {
-                game.sector_floors[l.sector] = nf
+                game.heights.floors[l.sector] = nf
             }
         } else if l.state == LIFT_WAITING {
             if l.wait_ticks > 0 {
@@ -1192,12 +1176,12 @@ priv fn step_sector_thinkers(map: MapData, player: Player, mut game: GameState) 
                 game.sound_events = game.sound_events | SFX_LIFT
             }
         } else if l.state == LIFT_RAISING {
-            let nf = game.sector_floors[l.sector] + l.speed
+            let nf = game.heights.floors[l.sector] + l.speed
             if nf >= l.high_floor {
-                game.sector_floors[l.sector] = l.high_floor
+                game.heights.floors[l.sector] = l.high_floor
                 l.state = LIFT_DONE
             } else {
-                game.sector_floors[l.sector] = nf
+                game.heights.floors[l.sector] = nf
             }
         }
         game.lifts[i] = l
@@ -1206,15 +1190,15 @@ priv fn step_sector_thinkers(map: MapData, player: Player, mut game: GameState) 
     // Moving floors / stairs
     for i in 0..game.floors.len() {
         let f = game.floors[i]
-        if !f.active || f.sector >= game.sector_floors.len() {
+        if !f.active || f.sector >= game.heights.floors.len() {
             continue
         }
-        let nf = game.sector_floors[f.sector] + f.speed
+        let nf = game.heights.floors[f.sector] + f.speed
         if (f.speed < 0.0 && nf <= f.target_floor) || (f.speed > 0.0 && nf >= f.target_floor) {
-            game.sector_floors[f.sector] = f.target_floor
+            game.heights.floors[f.sector] = f.target_floor
             f.active = false
         } else {
-            game.sector_floors[f.sector] = nf
+            game.heights.floors[f.sector] = nf
         }
         game.floors[i] = f
     }
@@ -1302,159 +1286,16 @@ priv fn find_highest_adjacent_floor(map: MapData, floors: Vec<f64>, sec_idx: u64
 }
 
 // ---------------------------------------------------------------------------
-// Spatial query adapters (will delegate directly to bsp.blood once merged)
+// Spatial query helpers backed by true DOOM BSP (`bsp.blood`)
 // ---------------------------------------------------------------------------
 
-/// Finds which sector contains `(x, y)` via horizontal ray-casting against
-/// sector boundary linedefs (clean fallback until `bsp.sector_at` is merged).
-pub fn game_sector_at(map: MapData, x: f64, y: f64) -> Option<u64> {
-    if map.sectors.len() == 0 {
-        return .None
-    }
-    if map.sectors.len() == 1 {
-        return .Some(0)
-    }
-    // Cast a ray in +X direction and pick the closest linedef hit to determine
-    // which side of that linedef `(x, y)` lies on.
-    let best_t: f64 = 10000000.0
-    let best_sec: i64 = -1
-    // Slight irrational slope avoids hitting vertices exactly
-    let rdx = 1.0
-    let rdy = 0.000137
-    for ld in map.linedefs {
-        let v1_idx = ld.v1.to_u64()
-        let v2_idx = ld.v2.to_u64()
-        if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
-            continue
-        }
-        let x1 = map.vertices[v1_idx].x.to_f64()
-        let y1 = map.vertices[v1_idx].y.to_f64()
-        let x2 = map.vertices[v2_idx].x.to_f64()
-        let y2 = map.vertices[v2_idx].y.to_f64()
-        let sx = x2 - x1
-        let sy = y2 - y1
-        let denom = rdx * sy - rdy * sx
-        if abs_f64(denom) < 0.0000001 {
-            continue
-        }
-        let qpx = x1 - x
-        let qpy = y1 - y
-        let t = (qpx * sy - qpy * sx) / denom
-        let u = (qpx * rdy - qpy * rdx) / denom
-        if t <= 0.0 || u < 0.0 || u > 1.0 {
-            continue
-        }
-        if t < best_t {
-            // In DOOM, front (right) side is to the right of v1->v2: cross((x-x1, y-y1), (sx, sy)) >= 0
-            let cross = (x - x1) * sy - (y - y1) * sx
-            if cross >= 0.0 {
-                if ld.right_sidedef.to_u64() < map.sidedefs.len() {
-                    best_t = t
-                    best_sec = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_i64()
-                }
-            } else if ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len() {
-                best_t = t
-                best_sec = map.sidedefs[ld.left_sidedef.to_u64()].sector.to_i64()
-            } else if ld.right_sidedef.to_u64() < map.sidedefs.len() {
-                best_t = t
-                best_sec = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_i64()
-            }
-        }
-    }
-    if best_sec >= 0 && best_sec.to_u64() < map.sectors.len() {
-        return .Some(best_sec.to_u64())
-    }
-    .Some(0)
-}
-
-pub fn game_floor_ceil_at(map: MapData, floors: Vec<f64>, ceils: Vec<f64>, x: f64, y: f64) -> (f64, f64) {
-    if game_sector_at(map, x, y) is .Some(sidx) {
-        if sidx < floors.len() && sidx < ceils.len() {
-            return (floors[sidx], ceils[sidx])
+pub fn game_floor_ceil_at(map: MapData, heights: SectorHeights, x: f64, y: f64) -> (f64, f64) {
+    if sector_at(map, x, y) is .Some(sidx) {
+        if sidx < heights.floors.len() && sidx < heights.ceils.len() {
+            return (heights.floors[sidx], heights.ceils[sidx])
         }
     }
     (0.0, 128.0)
-}
-
-pub fn game_line_of_sight(map: MapData, floors: Vec<f64>, ceils: Vec<f64>, x1: f64, y1: f64, x2: f64, y2: f64) -> bool {
-    for ld in map.linedefs {
-        let v1_idx = ld.v1.to_u64()
-        let v2_idx = ld.v2.to_u64()
-        if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
-            continue
-        }
-        let lx1 = map.vertices[v1_idx].x.to_f64()
-        let ly1 = map.vertices[v1_idx].y.to_f64()
-        let lx2 = map.vertices[v2_idx].x.to_f64()
-        let ly2 = map.vertices[v2_idx].y.to_f64()
-        if !segments_intersect(x1, y1, x2, y2, lx1, ly1, lx2, ly2) {
-            continue
-        }
-        let is_two_sided = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
-        if !is_two_sided {
-            return false
-        }
-        if ld.right_sidedef.to_u64() >= map.sidedefs.len() {
-            return false
-        }
-        let fs = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_u64()
-        let bs = map.sidedefs[ld.left_sidedef.to_u64()].sector.to_u64()
-        if fs < floors.len() && bs < floors.len() {
-            let open_top = if ceils[fs] < ceils[bs] { ceils[fs] } else { ceils[bs] }
-            let open_bot = if floors[fs] > floors[bs] { floors[fs] } else { floors[bs] }
-            if open_top <= open_bot {
-                return false
-            }
-        }
-    }
-    true
-}
-
-pub fn game_hitscan_wall_dist(map: MapData, floors: Vec<f64>, ceils: Vec<f64>, x: f64, y: f64, z: f64, angle: f64, max_dist: f64) -> f64 {
-    let rdx = det_cos(angle)
-    let rdy = det_sin(angle)
-    let best = max_dist
-    for ld in map.linedefs {
-        let v1_idx = ld.v1.to_u64()
-        let v2_idx = ld.v2.to_u64()
-        if v1_idx >= map.vertices.len() || v2_idx >= map.vertices.len() {
-            continue
-        }
-        let x1 = map.vertices[v1_idx].x.to_f64()
-        let y1 = map.vertices[v1_idx].y.to_f64()
-        let x2 = map.vertices[v2_idx].x.to_f64()
-        let y2 = map.vertices[v2_idx].y.to_f64()
-        let sx = x2 - x1
-        let sy = y2 - y1
-        let denom = rdx * sy - rdy * sx
-        if abs_f64(denom) < 0.000001 {
-            continue
-        }
-        let qpx = x1 - x
-        let qpy = y1 - y
-        let t = (qpx * sy - qpy * sx) / denom
-        let u = (qpx * rdy - qpy * rdx) / denom
-        if t <= 0.5 || t >= best || u < 0.0 || u > 1.0 {
-            continue
-        }
-        let is_two_sided = ld.left_sidedef != 65535 && ld.left_sidedef.to_u64() < map.sidedefs.len()
-        if !is_two_sided {
-            best = t
-            continue
-        }
-        if ld.right_sidedef.to_u64() < map.sidedefs.len() {
-            let fs = map.sidedefs[ld.right_sidedef.to_u64()].sector.to_u64()
-            let bs = map.sidedefs[ld.left_sidedef.to_u64()].sector.to_u64()
-            if fs < floors.len() && bs < floors.len() {
-                let open_top = if ceils[fs] < ceils[bs] { ceils[fs] } else { ceils[bs] }
-                let open_bot = if floors[fs] > floors[bs] { floors[fs] } else { floors[bs] }
-                if open_top <= open_bot || z < open_bot || z > open_top {
-                    best = t
-                }
-            }
-        }
-    }
-    best
 }
 
 pub fn dist_sq_point_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
@@ -1488,34 +1329,4 @@ pub fn segments_intersect(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, 
     let t = (acx * cdy - acy * cdx) / denom
     let u = (acx * aby - acy * abx) / denom
     t >= 0.0 && t <= 1.0 && u >= 0.0 && u <= 1.0
-}
-
-/// Pure deterministic atan2(y, x) (replaces with `det_atan2` once math.blood merges).
-pub fn game_atan2(y: f64, x: f64) -> f64 {
-    if abs_f64(x) < 0.0000001 {
-        if y > 0.0 { return HALF_PI }
-        if y < 0.0 { return -HALF_PI }
-        return 0.0
-    }
-    let z = y / x
-    let az = abs_f64(z)
-    let atan_abs = if az <= 1.0 {
-        game_atan_unit(az)
-    } else {
-        HALF_PI - game_atan_unit(1.0 / az)
-    }
-    let a = if z < 0.0 { -atan_abs } else { atan_abs }
-    if x > 0.0 {
-        a
-    } else if y >= 0.0 {
-        a + PI
-    } else {
-        a - PI
-    }
-}
-
-priv fn game_atan_unit(x: f64) -> f64 {
-    // Minimax rational approximation on [0, 1], accurate to < 0.0002 rad
-    let x2 = x * x
-    x / (1.0 + 0.28125 * x2 - 0.015 * x2 * x2)
 }
