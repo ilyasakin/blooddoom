@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Vercel-safe build script for blooddoom:
-# 1. Uses `blood` (installing Linux x86_64 v0.0.23 if missing and wasm-ld is available)
+# 1. Uses `blood` (installing Linux x86_64 v0.0.25 if missing and wasm-ld is available)
 #    to compile web/blooddoom.wasm, or falls back cleanly to prebuilt web/blooddoom.wasm.
 # 2. Fetches open-source Freedoom Phase 1 (freedoom1.wad, BSD-3-Clause) into
 #    web/assets/freedoom1.wad so public deployments play Freedoom E1M1 out of the box
@@ -12,7 +12,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.blood/bin:$PATH"
 
-BLOOD_VERSION="${BLOOD_VERSION:-0.0.23}"
+BLOOD_VERSION="${BLOOD_VERSION:-0.0.25}"
 
 has_wasm_ld() {
   if command -v wasm-ld >/dev/null 2>&1; then return 0; fi

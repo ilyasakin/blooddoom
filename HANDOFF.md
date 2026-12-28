@@ -10,12 +10,12 @@ Build **`blooddoom`**: the Blood programming language's **"Can it run DOOM?"** s
 3. **Native Desktop (optional `pkg/ui` Metal window)**,
 with **bit-identical deterministic `Native == Wasm` framebuffer parity**.
 
-## Environment & Blood v0.0.23 Ground Truth
-- Blood `0.0.23` is installed at `/Users/ilyasakin/.blood/bin/blood`.
+## Environment & Blood v0.0.25 Ground Truth
+- Blood `0.0.25` is installed at `/Users/ilyasakin/.blood/bin/blood`.
 - **Mandatory reading before writing Blood code:**
-  - `/Users/ilyasakin/.blood/toolchains/v0.0.23/share/skill/SKILL.md`
+  - `/Users/ilyasakin/.blood/toolchains/v0.0.25/share/skill/SKILL.md`
   - `blood guide language`, `blood guide effects`, `blood guide std`, `blood guide ffi`
-- Key Blood v0.0.23 rules:
+- Key Blood v0.0.25 rules:
   - `self` is a reserved keyword — name receivers `w: WadFile`, `fb: Framebuffer`, `eng: Engine`.
   - Keep `core/package.blood` strictly `caps: []` with zero `std.Unsafe`.
   - Keep math deterministic (`core/src/math.blood`) so Native arm64 and wasm32 produce **identical framebuffer hashes**.
@@ -48,4 +48,4 @@ node parity/run.mjs   # Verifies Native == Wasm bit-exact 320x200 RGBA framebuff
    - Download/test against open-source **Freedoom Phase 1 (`freedoom1.wad`, BSD-3-Clause)** `E1M1`, verify real BSP traversal, textured frame hashes, Native == Wasm exact parity, and zero `blood lint` warnings.
 
 ## Ready-to-Paste `/swarm` Prompt
-> Read `HANDOFF.md` and `/Users/ilyasakin/.blood/toolchains/v0.0.23/share/skill/SKILL.md`. Coordinate a swarm to turn `blooddoom` into a real, playable pure-Blood (`caps: []`, zero `unsafe`) DOOM engine capable of loading and playing open-source Freedoom (`freedoom1.wad`) E1M1 with real DOOM BSP traversal, textured walls/flats/sprites, doors/lifts, weapons & enemy AI, interactive terminal ANSI mode, and a smooth 60 FPS browser Wasm frontend with persistent state — keeping 100% Native == Wasm deterministic framebuffer parity and `git config user.email` as `ashnwor@gmail.com`.
+> Read `HANDOFF.md` and `/Users/ilyasakin/.blood/toolchains/v0.0.25/share/skill/SKILL.md`. Coordinate a swarm to turn `blooddoom` into a real, playable pure-Blood (`caps: []`, zero `unsafe`) DOOM engine capable of loading and playing open-source Freedoom (`freedoom1.wad`) E1M1 with real DOOM BSP traversal, textured walls/flats/sprites, doors/lifts, weapons & enemy AI, interactive terminal ANSI mode, and a smooth 60 FPS browser Wasm frontend with persistent state — keeping 100% Native == Wasm deterministic framebuffer parity and `git config user.email` as `ashnwor@gmail.com`.
