@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Vercel-safe build script for blooddoom:
-# 1. Uses `blood` (installing Linux x86_64 v0.0.25 if missing and wasm-ld is available)
+# 1. Uses `blood` (installing Linux x86_64 v0.0.30 if missing and wasm-ld is available)
 #    to compile web/blooddoom.wasm, or falls back cleanly to prebuilt web/blooddoom.wasm.
 # 2. Fetches open-source Freedoom Phase 1 (freedoom1.wad, BSD-3-Clause) into
 #    web/assets/freedoom1.wad so public deployments play Freedoom E1M1 out of the box
@@ -12,7 +12,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.blood/bin:$PATH"
 
-BLOOD_VERSION="${BLOOD_VERSION:-0.0.25}"
+BLOOD_VERSION="${BLOOD_VERSION:-0.0.30}"
+BLOOD_LINUX_X86_64_SHA256="${BLOOD_LINUX_X86_64_SHA256:-634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab}"
 
 has_wasm_ld() {
   if command -v wasm-ld >/dev/null 2>&1; then return 0; fi
@@ -40,10 +41,14 @@ install_blood_linux_x86_64() {
   local archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
   local base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
   curl -fsSL --max-time 120 "$base/$archive" -o "$tmp/$archive"
-  curl -fsSL --max-time 60 "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+  if [ "$BLOOD_VERSION" = "0.0.30" ] && [ -n "$BLOOD_LINUX_X86_64_SHA256" ]; then
+    printf '%s  %s\n' "$BLOOD_LINUX_X86_64_SHA256" "$archive" > "$tmp/archive.sha256"
+  else
+    curl -fsSL --max-time 60 "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+    grep "  ${archive}\$" "$tmp/SHA256SUMS.txt" > "$tmp/archive.sha256"
+  fi
   (
     cd "$tmp"
-    grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
     sha256sum -c archive.sha256
   )
   mkdir -p "$dir/bin"
